@@ -29,8 +29,8 @@ Most local AI tools on Windows force you into either a cramped chat window where
 
 ## Installation & Usage
 
-1. Download **`Aetherity-v1.0.0-Windows-x64.zip`** from the [Releases](https://github.com/2008robocode-crypto/Aetherity-windows/releases) page and extract it.
-2. Run **`Aetherity-Setup-1.0.0.exe`** to install Aetherity (or run `Aetherity-Unpacked\Aetherity.exe` directly).
+1. Download **[`Aetherity-Setup-1.0.0.exe`](https://github.com/2008robocode-crypto/Aetherity-windows/raw/main/Aetherity-Setup-1.0.0.exe)** (or grab it from the repository root).
+2. Run **`Aetherity-Setup-1.0.0.exe`** to install and launch Aetherity.
 3. Inside Aetherity, click **Setup Local Engine → Install Vulkan Engine** (or **Settings → Models**), then download your preferred GGUF model (e.g. `Qwen3-Coder 30B A3B`).
 4. Click **No Project** in the composer to open any local folder and start editing!
 
