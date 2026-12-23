@@ -1,0 +1,852 @@
+import crypto from 'crypto';
+import {
+  AgentStreamEvent,
+  AppSettings,
+  ChatMessage,
+  Conversation,
+  FileDiffCheckpoint,
+  InstalledModel,
+  ThinkingMode,
+  ToolCallRecord,
+} from './types';
+import { EngineManager } from './engineManager';
+import { PersistenceStore } from './persistence';
+import {
+  applyCreateFolder,
+  applyDeleteFile,
+  applyEditFile,
+  applyWriteFile,
+  flattenWorkspaceFiles,
+  listWorkspaceTree,
+  previewEditFile,
+  previewWriteFile,
+  readWorkspaceFile,
+  searchWorkspaceText,
+} from './workspaceAgent';
+
+const MUTATING_TOOLS = new Set(['write_file', 'edit_file', 'create_folder', 'delete_file']);
+
+const WORKSPACE_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'list_files',
+      description: 'List files and folders inside the active workspace directory.',
+      parameters: {
+        type: 'object',
+        properties: {
+          subDir: { type: 'string', description: 'Optional relative subdirectory (default ".")' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a file from the active workspace with line numbers.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative path inside the workspace' },
+          startLine: { type: 'number', description: 'Optional 1-based start line' },
+          endLine: { type: 'number', description: 'Optional 1-based end line' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_text',
+      description: 'Search for a text string across all non-binary files in the workspace.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Case-insensitive text to search for' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'create_folder',
+      description: 'Create a directory (and any parent directories) inside the workspace.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative folder path to create' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Create a new file or replace an entire file inside the workspace.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative file path' },
+          content: { type: 'string', description: 'Full file contents to write' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_file',
+      description: 'Make a surgical exact-match replacement inside an existing file.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative file path' },
+          target: { type: 'string', description: 'Exact existing text to replace (including whitespace)' },
+          replacement: { type: 'string', description: 'New replacement text' },
+        },
+        required: ['path', 'target', 'replacement'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'delete_file',
+      description: 'Delete a single file inside the workspace (backed up for Undo).',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative file path to delete' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+];
+
+interface ApiMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_calls?: Array<{
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }>;
+  tool_call_id?: string;
+}
+
+class ThinkTagSplitter {
+  private inThink = false;
+  private buffer = '';
+
+  push(chunk: string): { content: string; thinking: string } {
+    this.buffer += chunk;
+    let content = '';
+    let thinking = '';
+
+    while (this.buffer.length > 0) {
+      if (!this.inThink) {
+        const start = this.buffer.indexOf('<think>');
+        if (start === -1) {
+          // Keep tail if it might be a partial "<think>" tag
+          const partial = this.partialSuffix(this.buffer, '<think>');
+          content += this.buffer.slice(0, this.buffer.length - partial);
+          this.buffer = this.buffer.slice(this.buffer.length - partial);
+          break;
+        }
+        content += this.buffer.slice(0, start);
+        this.buffer = this.buffer.slice(start + 7);
+        this.inThink = true;
+      } else {
+        const end = this.buffer.indexOf('</think>');
+        if (end === -1) {
+          const partial = this.partialSuffix(this.buffer, '</think>');
+          thinking += this.buffer.slice(0, this.buffer.length - partial);
+          this.buffer = this.buffer.slice(this.buffer.length - partial);
+          break;
+        }
+        thinking += this.buffer.slice(0, end);
+        this.buffer = this.buffer.slice(end + 8);
+        this.inThink = false;
+      }
+    }
+
+    return { content, thinking };
+  }
+
+  flush(): { content: string; thinking: string } {
+    const out = this.inThink ? { content: '', thinking: this.buffer } : { content: this.buffer, thinking: '' };
+    this.buffer = '';
+    return out;
+  }
+
+  private partialSuffix(text: string, tag: string): number {
+    for (let len = Math.min(tag.length - 1, text.length); len > 0; len--) {
+      if (text.endsWith(tag.slice(0, len))) return len;
+    }
+    return 0;
+  }
+}
+
+export class AgentLoopManager {
+  private activeAbort: AbortController | null = null;
+  private pendingApprovals = new Map<string, (approved: boolean) => void>();
+
+  constructor(
+    private store: PersistenceStore,
+    private engine: EngineManager
+  ) {}
+
+  stop(): void {
+    this.activeAbort?.abort();
+    for (const [, resolve] of this.pendingApprovals) {
+      resolve(false);
+    }
+    this.pendingApprovals.clear();
+  }
+
+  resolveApproval(toolCallId: string, approved: boolean): void {
+    const resolver = this.pendingApprovals.get(toolCallId);
+    if (resolver) {
+      this.pendingApprovals.delete(toolCallId);
+      resolver(approved);
+    }
+  }
+
+  private buildSystemPrompt(
+    settings: AppSettings,
+    projectPath: string | null,
+    mode: ThinkingMode
+  ): string {
+    const modeNote =
+      mode === 'fast'
+        ? 'Mode: FAST. Be crisp, direct, and concise. Avoid rambling explanations—act with tools and summarize briefly.'
+        : 'Mode: THINKING. Reason carefully before complex multi-file edits, verify edge cases, then execute clean changes.';
+
+    if (!projectPath) {
+      return `You are Aetherity, a fast, precise local AI engineering assistant running natively on ${settings.userName}'s Windows PC.\n${modeNote}\nNo project folder is selected yet. Answer clearly, and let the user know they can pick a project folder in the composer so you can read and edit files directly.`;
+    }
+
+    const filePreview = flattenWorkspaceFiles(projectPath, 120);
+    return [
+      `You are Aetherity, a fast, precise local agentic coding assistant running natively on ${settings.userName}'s Windows PC.`,
+      modeNote,
+      `Active Workspace: ${projectPath}`,
+      `You have direct tools to inspect, search, create, edit, and delete files inside this workspace ONLY.`,
+      `Rules:`,
+      `- Read files before editing them. Prefer surgical edit_file replacements over rewriting huge files.`,
+      `- Never fabricate file contents or claim edits succeeded unless a tool call returned success.`,
+      `- Keep your final summary short and scannable (files changed + next step).`,
+      filePreview.length > 0 ? `\nWorkspace map (truncated):\n${filePreview.join('\n')}` : '',
+    ].join('\n');
+  }
+
+  private pickEndpointAndModel(
+    settings: AppSettings,
+    installed: InstalledModel[],
+    mode: ThinkingMode
+  ): {
+    isExternal: boolean;
+    baseUrl: string;
+    apiKey: string;
+    modelName: string;
+    localModel?: InstalledModel;
+    supportsThinking: boolean;
+  } {
+    if (settings.externalEnabled && settings.externalBaseUrl.trim()) {
+      const modelName =
+        mode === 'thinking'
+          ? settings.externalThinkingModel.trim() || settings.externalFastModel.trim()
+          : settings.externalFastModel.trim() || settings.externalThinkingModel.trim();
+      if (!modelName) {
+        throw new Error('Configure an external model name in Settings → Models.');
+      }
+      return {
+        isExternal: true,
+        baseUrl: settings.externalBaseUrl.replace(/\/+$/, ''),
+        apiKey: settings.externalApiKey.trim(),
+        modelName,
+        supportsThinking: true,
+      };
+    }
+
+    const desiredId =
+      mode === 'thinking'
+        ? settings.thinkingModelId || settings.fastModelId
+        : settings.fastModelId || settings.thinkingModelId;
+
+    const chosen =
+      installed.find((m) => m.id === desiredId) ||
+      (mode === 'thinking' ? installed.find((m) => m.supportsThinking) : undefined) ||
+      installed[0];
+
+    if (!chosen) {
+      throw new Error(
+        'No local model installed yet. Open Settings → Models to download Qwen3-Coder 30B (or import a local .gguf file), or enable an external OpenAI-compatible URL.'
+      );
+    }
+
+    return {
+      isExternal: false,
+      baseUrl: `http://127.0.0.1:${settings.enginePort || 18421}/v1`,
+      apiKey: '',
+      modelName: chosen.name,
+      localModel: chosen,
+      supportsThinking: chosen.supportsThinking,
+    };
+  }
+
+  async runTurn(
+    conversationId: string,
+    userText: string,
+    mentions: string[],
+    modeOverride: ThinkingMode | undefined,
+    emit: (ev: AgentStreamEvent) => void
+  ): Promise<Conversation> {
+    this.stop();
+
+    const settings = this.store.getSettings();
+    const mode: ThinkingMode = modeOverride ?? settings.thinkingMode ?? 'fast';
+    const installed = this.store.getInstalledModels();
+    const allConvs = this.store.getConversations();
+    const conv = allConvs.find((c) => c.id === conversationId);
+    if (!conv) throw new Error('Conversation not found.');
+
+    const projectPath = conv.projectPath;
+    const mentionContext: string[] = [];
+    if (projectPath && mentions.length > 0) {
+      for (const m of mentions) {
+        try {
+          const clean = m.replace(/^@/, '').trim();
+          if (clean.endsWith('/')) {
+            const tree = listWorkspaceTree(projectPath, clean, 2, 60);
+            mentionContext.push(`Mentioned folder @${clean}:\n${JSON.stringify(tree, null, 2)}`);
+          } else {
+            const file = readWorkspaceFile(projectPath, clean, 1, 400);
+            mentionContext.push(`Mentioned file @${file.relativePath}:\n${file.content}`);
+          }
+        } catch {
+          // ignore invalid mention
+        }
+      }
+    }
+
+    const userMsg: ChatMessage = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      content: userText,
+      mentions,
+      timestamp: Date.now(),
+    };
+    conv.messages.push(userMsg);
+    if (conv.messages.length === 1) {
+      conv.title = userText.trim().slice(0, 48) || 'New Conversation';
+    }
+    conv.updatedAt = Date.now();
+    this.store.upsertConversation(conv);
+
+    const assistantMsg: ChatMessage = {
+      id: crypto.randomUUID(),
+      role: 'assistant',
+      content: '',
+      thinking: '',
+      mode,
+      toolCalls: [],
+      timestamp: Date.now(),
+      isStreaming: true,
+    };
+    conv.messages.push(assistantMsg);
+
+    const startedAt = Date.now();
+    const abort = new AbortController();
+    this.activeAbort = abort;
+
+    try {
+      const target = this.pickEndpointAndModel(settings, installed, mode);
+      assistantMsg.modelLabel = target.modelName;
+
+      emit({
+        conversationId,
+        messageId: assistantMsg.id,
+        type: 'start',
+        modelLabel: target.modelName,
+      });
+
+      if (!target.isExternal && target.localModel) {
+        emit({
+          conversationId,
+          messageId: assistantMsg.id,
+          type: 'status',
+          statusText:
+            this.engine.getStatus().activeModelId === target.localModel.id &&
+            this.engine.getStatus().running
+              ? `${target.modelName} ready`
+              : `Loading ${target.modelName} on Vulkan...`,
+        });
+        await this.engine.startModel(
+          target.localModel.filePath,
+          target.localModel.id,
+          target.localModel.name,
+          settings
+        );
+      }
+
+      // Build OpenAI messages history
+      const apiMessages: ApiMessage[] = [
+        { role: 'system', content: this.buildSystemPrompt(settings, projectPath, mode) },
+      ];
+
+      for (const msg of conv.messages.slice(0, -1)) {
+        if (msg.role === 'user') {
+          apiMessages.push({ role: 'user', content: msg.content });
+        } else {
+          apiMessages.push({ role: 'assistant', content: msg.content || '' });
+        }
+      }
+
+      if (mentionContext.length > 0) {
+        const last = apiMessages[apiMessages.length - 1];
+        last.content = `${last.content}\n\n---\nAttached context:\n${mentionContext.join('\n\n')}`;
+      }
+
+      const maxSteps = projectPath ? 14 : 1;
+
+      for (let step = 0; step < maxSteps; step++) {
+        if (abort.signal.aborted) break;
+
+        emit({
+          conversationId,
+          messageId: assistantMsg.id,
+          type: 'status',
+          statusText: step === 0 ? (mode === 'thinking' ? 'Thinking...' : 'Generating...') : 'Working on next step...',
+        });
+
+        const payload: Record<string, unknown> = {
+          model: target.isExternal ? target.modelName : target.localModel?.id || target.modelName,
+          messages: apiMessages,
+          stream: true,
+          temperature: mode === 'thinking' ? 0.6 : 0.2,
+          top_p: mode === 'thinking' ? 0.95 : 0.85,
+        };
+
+        if (projectPath) {
+          payload.tools = WORKSPACE_TOOLS;
+          payload.tool_choice = 'auto';
+        }
+        if (target.supportsThinking) {
+          payload.chat_template_kwargs = { enable_thinking: mode === 'thinking' };
+        }
+
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
+
+        const res = await fetch(`${target.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          signal: abort.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          const errText = await res.text().catch(() => '');
+          throw new Error(`Model API error (${res.status}): ${errText.slice(0, 300)}`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
+        const splitter = new ThinkTagSplitter();
+        let turnContent = '';
+        const assembledCalls: Array<{
+          id: string;
+          name: string;
+          arguments: string;
+        }> = [];
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuffer += decoder.decode(value, { stream: true });
+
+          const lines = sseBuffer.split(/\r?\n/);
+          sseBuffer = lines.pop() ?? '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const dataStr = line.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
+
+            let json: {
+              choices?: Array<{
+                delta?: {
+                  content?: string | null;
+                  reasoning_content?: string | null;
+                  tool_calls?: Array<{
+                    index: number;
+                    id?: string;
+                    function?: { name?: string; arguments?: string };
+                  }>;
+                };
+              }>;
+            };
+            try {
+              json = JSON.parse(dataStr);
+            } catch {
+              continue;
+            }
+
+            const delta = json.choices?.[0]?.delta;
+            if (!delta) continue;
+
+            if (delta.reasoning_content) {
+              assistantMsg.thinking = (assistantMsg.thinking ?? '') + delta.reasoning_content;
+              emit({
+                conversationId,
+                messageId: assistantMsg.id,
+                type: 'thinking',
+                text: delta.reasoning_content,
+              });
+            }
+
+            if (delta.content) {
+              const split = splitter.push(delta.content);
+              if (split.thinking) {
+                assistantMsg.thinking = (assistantMsg.thinking ?? '') + split.thinking;
+                emit({
+                  conversationId,
+                  messageId: assistantMsg.id,
+                  type: 'thinking',
+                  text: split.thinking,
+                });
+              }
+              if (split.content) {
+                turnContent += split.content;
+                assistantMsg.content += split.content;
+                emit({
+                  conversationId,
+                  messageId: assistantMsg.id,
+                  type: 'content',
+                  text: split.content,
+                });
+              }
+            }
+
+            if (delta.tool_calls) {
+              for (const tc of delta.tool_calls) {
+                const idx = tc.index ?? 0;
+                if (!assembledCalls[idx]) {
+                  assembledCalls[idx] = {
+                    id: tc.id || `call_${crypto.randomUUID().slice(0, 8)}`,
+                    name: '',
+                    arguments: '',
+                  };
+                }
+                if (tc.id) assembledCalls[idx].id = tc.id;
+                if (tc.function?.name) assembledCalls[idx].name += tc.function.name;
+                if (tc.function?.arguments) assembledCalls[idx].arguments += tc.function.arguments;
+              }
+            }
+          }
+        }
+
+        const tail = splitter.flush();
+        if (tail.thinking) {
+          assistantMsg.thinking = (assistantMsg.thinking ?? '') + tail.thinking;
+          emit({ conversationId, messageId: assistantMsg.id, type: 'thinking', text: tail.thinking });
+        }
+        if (tail.content) {
+          turnContent += tail.content;
+          assistantMsg.content += tail.content;
+          emit({ conversationId, messageId: assistantMsg.id, type: 'content', text: tail.content });
+        }
+
+        const validCalls = assembledCalls.filter((c) => c && c.name);
+        if (validCalls.length === 0 || !projectPath) {
+          break;
+        }
+
+        apiMessages.push({
+          role: 'assistant',
+          content: turnContent || null,
+          tool_calls: validCalls.map((c) => ({
+            id: c.id,
+            type: 'function',
+            function: { name: c.name, arguments: c.arguments || '{}' },
+          })),
+        });
+
+        // Execute tool calls sequentially for deterministic edits & approval cards
+        for (const call of validCalls) {
+          if (abort.signal.aborted) break;
+
+          let parsedArgs: Record<string, unknown> = {};
+          try {
+            parsedArgs = call.arguments ? (JSON.parse(call.arguments) as Record<string, unknown>) : {};
+          } catch {
+            parsedArgs = {};
+          }
+
+          const record: ToolCallRecord = {
+            id: call.id,
+            name: call.name,
+            args: parsedArgs,
+            status: 'running',
+            summary: summarizeTool(call.name, parsedArgs),
+          };
+          assistantMsg.toolCalls = [...(assistantMsg.toolCalls ?? []), record];
+          emit({
+            conversationId,
+            messageId: assistantMsg.id,
+            type: 'tool_call',
+            toolCall: { ...record },
+          });
+
+          const isMutating = MUTATING_TOOLS.has(call.name);
+          if (isMutating && settings.permissionMode === 'ask') {
+            try {
+              const preview = buildToolPreview(projectPath, call.name, parsedArgs);
+              record.previewDiff = preview.diffText;
+              record.previewPath = preview.path;
+              record.previewAction = preview.action;
+            } catch (err) {
+              record.status = 'error';
+              record.error = err instanceof Error ? err.message : String(err);
+              emit({ conversationId, messageId: assistantMsg.id, type: 'tool_update', toolCall: { ...record } });
+              apiMessages.push({
+                role: 'tool',
+                tool_call_id: call.id,
+                content: JSON.stringify({ error: record.error }),
+              });
+              continue;
+            }
+
+            record.status = 'pending';
+            emit({
+              conversationId,
+              messageId: assistantMsg.id,
+              type: 'tool_approval_needed',
+              toolCall: { ...record },
+            });
+
+            const approved = await new Promise<boolean>((resolve) => {
+              this.pendingApprovals.set(call.id, resolve);
+            });
+
+            if (!approved) {
+              record.status = 'rejected';
+              record.result = 'User rejected this action.';
+              emit({ conversationId, messageId: assistantMsg.id, type: 'tool_update', toolCall: { ...record } });
+              apiMessages.push({
+                role: 'tool',
+                tool_call_id: call.id,
+                content: JSON.stringify({ rejected: true, reason: 'User declined this file change.' }),
+              });
+              continue;
+            }
+            record.status = 'running';
+            emit({ conversationId, messageId: assistantMsg.id, type: 'tool_update', toolCall: { ...record } });
+          }
+
+          try {
+            const { toolOutput, checkpoint } = executeTool(
+              projectPath,
+              call.name,
+              parsedArgs,
+              conversationId,
+              call.id
+            );
+            record.status = 'done';
+            record.result = toolOutput;
+            if (checkpoint) {
+              record.checkpointId = checkpoint.id;
+              conv.checkpoints.push(checkpoint);
+              emit({
+                conversationId,
+                messageId: assistantMsg.id,
+                type: 'checkpoint',
+                checkpoint,
+              });
+            }
+            emit({ conversationId, messageId: assistantMsg.id, type: 'tool_update', toolCall: { ...record } });
+            apiMessages.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: toolOutput,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            record.status = 'error';
+            record.error = msg;
+            emit({ conversationId, messageId: assistantMsg.id, type: 'tool_update', toolCall: { ...record } });
+            apiMessages.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: JSON.stringify({ error: msg }),
+            });
+          }
+        }
+      }
+
+      assistantMsg.isStreaming = false;
+      assistantMsg.elapsedMs = Date.now() - startedAt;
+      conv.updatedAt = Date.now();
+      this.store.upsertConversation(conv);
+
+      emit({
+        conversationId,
+        messageId: assistantMsg.id,
+        type: 'done',
+        elapsedMs: assistantMsg.elapsedMs,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      assistantMsg.isStreaming = false;
+      assistantMsg.elapsedMs = Date.now() - startedAt;
+      if (abort.signal.aborted || msg.toLowerCase().includes('abort')) {
+        if (!assistantMsg.content) assistantMsg.content = '*Generation stopped.*';
+        emit({ conversationId, messageId: assistantMsg.id, type: 'done', elapsedMs: assistantMsg.elapsedMs });
+      } else {
+        assistantMsg.error = msg;
+        emit({ conversationId, messageId: assistantMsg.id, type: 'error', error: msg });
+      }
+      conv.updatedAt = Date.now();
+      this.store.upsertConversation(conv);
+    } finally {
+      if (this.activeAbort === abort) {
+        this.activeAbort = null;
+      }
+    }
+
+    return conv;
+  }
+}
+
+function summarizeTool(name: string, args: Record<string, unknown>): string {
+  const p = typeof args.path === 'string' ? args.path : typeof args.subDir === 'string' ? args.subDir : '';
+  switch (name) {
+    case 'list_files':
+      return `List files in ${p || '.'}`;
+    case 'read_file':
+      return `Read ${p}`;
+    case 'search_text':
+      return `Search "${String(args.query ?? '')}"`;
+    case 'create_folder':
+      return `Create folder ${p}`;
+    case 'write_file':
+      return `Write ${p}`;
+    case 'edit_file':
+      return `Edit ${p}`;
+    case 'delete_file':
+      return `Delete ${p}`;
+    default:
+      return name;
+  }
+}
+
+function buildToolPreview(
+  projectPath: string,
+  name: string,
+  args: Record<string, unknown>
+): { path: string; action: 'create' | 'edit' | 'delete' | 'mkdir'; diffText: string } {
+  const p = String(args.path ?? '');
+  if (name === 'write_file') {
+    const pv = previewWriteFile(projectPath, p, String(args.content ?? ''));
+    return { path: pv.relativePath, action: pv.action, diffText: pv.diffText };
+  }
+  if (name === 'edit_file') {
+    const pv = previewEditFile(projectPath, p, String(args.target ?? ''), String(args.replacement ?? ''));
+    return { path: pv.relativePath, action: 'edit', diffText: pv.diffText };
+  }
+  if (name === 'create_folder') {
+    return { path: p, action: 'mkdir', diffText: `+ mkdir ${p}` };
+  }
+  if (name === 'delete_file') {
+    return { path: p, action: 'delete', diffText: `- delete ${p}` };
+  }
+  return { path: p, action: 'edit', diffText: '' };
+}
+
+function executeTool(
+  projectPath: string,
+  name: string,
+  args: Record<string, unknown>,
+  conversationId: string,
+  toolCallId: string
+): { toolOutput: string; checkpoint?: FileDiffCheckpoint } {
+  switch (name) {
+    case 'list_files': {
+      const tree = listWorkspaceTree(projectPath, String(args.subDir ?? '.'), 4, 200);
+      return { toolOutput: JSON.stringify(tree) };
+    }
+    case 'read_file': {
+      const res = readWorkspaceFile(
+        projectPath,
+        String(args.path ?? ''),
+        typeof args.startLine === 'number' ? args.startLine : undefined,
+        typeof args.endLine === 'number' ? args.endLine : undefined
+      );
+      return { toolOutput: JSON.stringify(res) };
+    }
+    case 'search_text': {
+      const res = searchWorkspaceText(projectPath, String(args.query ?? ''));
+      return { toolOutput: JSON.stringify(res) };
+    }
+    case 'create_folder': {
+      const cp = applyCreateFolder(projectPath, String(args.path ?? ''), conversationId, toolCallId);
+      return { toolOutput: JSON.stringify({ ok: true, path: cp.relativePath, action: 'mkdir' }), checkpoint: cp };
+    }
+    case 'write_file': {
+      const cp = applyWriteFile(
+        projectPath,
+        String(args.path ?? ''),
+        String(args.content ?? ''),
+        conversationId,
+        toolCallId
+      );
+      return {
+        toolOutput: JSON.stringify({
+          ok: true,
+          path: cp.relativePath,
+          action: cp.action,
+          additions: cp.additions,
+          deletions: cp.deletions,
+        }),
+        checkpoint: cp,
+      };
+    }
+    case 'edit_file': {
+      const cp = applyEditFile(
+        projectPath,
+        String(args.path ?? ''),
+        String(args.target ?? ''),
+        String(args.replacement ?? ''),
+        conversationId,
+        toolCallId
+      );
+      return {
+        toolOutput: JSON.stringify({
+          ok: true,
+          path: cp.relativePath,
+          action: cp.action,
+          additions: cp.additions,
+          deletions: cp.deletions,
+        }),
+        checkpoint: cp,
+      };
+    }
+    case 'delete_file': {
+      const cp = applyDeleteFile(projectPath, String(args.path ?? ''), conversationId, toolCallId);
+      return { toolOutput: JSON.stringify({ ok: true, path: cp.relativePath, action: 'delete' }), checkpoint: cp };
+    }
+    default:
+      throw new Error(`Unknown tool: ${name}`);
+  }
+}

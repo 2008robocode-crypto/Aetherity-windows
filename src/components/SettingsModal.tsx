@@ -1,0 +1,749 @@
+import React, { useState } from 'react';
+import {
+  Briefcase,
+  Check,
+  Cpu,
+  Download,
+  FolderPlus,
+  Globe,
+  HardDrive,
+  Loader2,
+  Palette,
+  Search,
+  Settings,
+  Terminal,
+  Trash2,
+  Wrench,
+  X,
+  MessageSquare,
+} from 'lucide-react';
+import {
+  AppSettings,
+  DownloadProgress,
+  EngineStatus,
+  InstalledModel,
+  ModelCatalogEntry,
+  formatBytes,
+} from '../types';
+
+interface SettingsModalProps {
+  initialTab?: string;
+  settings: AppSettings;
+  engineStatus: EngineStatus | null;
+  catalog: ModelCatalogEntry[];
+  installedModels: InstalledModel[];
+  downloads: Record<string, DownloadProgress>;
+  conversationCount: number;
+  onClose: () => void;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onInstallEngine: () => void;
+  onCancelEngineInstall: () => void;
+  onDownloadModel: (catalogId: string) => void;
+  onCancelDownload: (id: string) => void;
+  onImportLocalGguf: () => void;
+  onRemoveModel: (modelId: string, deleteFile: boolean) => void;
+}
+
+const TABS = [
+  { id: 'general', label: 'General', icon: Settings },
+  { id: 'appearance', label: 'Appearance', icon: Palette },
+  { id: 'models', label: 'Models', icon: Cpu },
+  { id: 'environment', label: 'Environment', icon: Terminal },
+  { id: 'browser', label: 'Browser', icon: Globe },
+  { id: 'conversations', label: 'Conversations', icon: MessageSquare },
+];
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  initialTab = 'general',
+  settings,
+  engineStatus,
+  catalog,
+  installedModels,
+  downloads,
+  conversationCount,
+  onClose,
+  onUpdateSettings,
+  onInstallEngine,
+  onCancelEngineInstall,
+  onDownloadModel,
+  onCancelDownload,
+  onImportLocalGguf,
+  onRemoveModel,
+}) => {
+  const [activeTab, setActiveTab] = useState(initialTab);
+  const [search, setSearch] = useState('');
+
+  const filteredTabs = TABS.filter(
+    (t) => !search.trim() || t.label.toLowerCase().includes(search.toLowerCase())
+  );
+
+  const engineDownload = downloads['llama-cpp-vulkan'];
+  const isEngineDownloading =
+    engineDownload &&
+    (engineDownload.status === 'downloading' || engineDownload.status === 'extracting');
+
+  return (
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-6 backdrop-blur-sm"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="glass-panel flex h-[82vh] max-h-[680px] w-full max-w-[920px] overflow-hidden rounded-3xl"
+      >
+        {/* Left Navigation Column */}
+        <div className="flex w-[225px] shrink-0 flex-col border-r border-white/[0.08] bg-black/25 p-3">
+          <div className="mb-3 flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5">
+            <Search size={13} className="text-zinc-500" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search settings"
+              className="w-full bg-transparent text-[12px] text-zinc-200 placeholder:text-zinc-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="px-2 pb-1 text-[10.5px] font-medium text-zinc-500">Settings</div>
+          <nav className="flex-1 space-y-0.5">
+            {filteredTabs.map(({ id, label, icon: Icon }) => {
+              const active = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  onClick={() => setActiveTab(id)}
+                  className={`flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-[12.5px] transition ${
+                    active
+                      ? 'border border-blue-500/40 bg-white/[0.07] font-medium text-zinc-100'
+                      : 'border border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                  }`}
+                >
+                  <Icon size={14} className={active ? 'text-blue-400' : 'text-zinc-500'} />
+                  {label}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="mt-2 border-t border-white/[0.06] pt-2.5 px-2 text-[11px] text-zinc-500">
+            <div className="font-medium text-zinc-300">Aetherity v0.1.0</div>
+            <div className="truncate text-[10.5px] text-zinc-600">Standalone · llama.cpp Vulkan</div>
+          </div>
+        </div>
+
+        {/* Right Settings Content */}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="flex items-start justify-between border-b border-white/[0.06] px-7 py-5">
+            <div>
+              <h2 className="text-[18px] font-semibold capitalize text-zinc-100">{activeTab}</h2>
+              <p className="mt-0.5 text-[12.5px] text-zinc-500">
+                {activeTab === 'general' && 'Configure agent execution, permissions, and input behavior.'}
+                {activeTab === 'appearance' && 'Customize your greeting name and accent theme.'}
+                {activeTab === 'models' &&
+                  'Install the standalone llama.cpp (Vulkan) engine, download GGUF models, and map Fast/Thinking slots.'}
+                {activeTab === 'environment' && 'Manage local workspace defaults and upcoming SSH host profiles.'}
+                {activeTab === 'browser' && 'Configure built-in browser preferences and Browser Subagent URL rules.'}
+                {activeTab === 'conversations' && 'Manage local chat history stored on this computer.'}
+              </p>
+            </div>
+            <button
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-white/[0.07] hover:text-zinc-100"
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto px-7 py-5">
+            {/* GENERAL */}
+            {activeTab === 'general' && (
+              <div className="space-y-6">
+                <section>
+                  <h3 className="mb-2.5 text-[12.5px] font-medium text-zinc-200">Interface Layout</h3>
+                  <div className="grid grid-cols-2 gap-3">
+                    {[
+                      {
+                        id: 'knowledge' as const,
+                        title: 'Knowledge Work',
+                        desc: 'Simplified interface for research, writing, and everyday tasks.',
+                        icon: Briefcase,
+                      },
+                      {
+                        id: 'engineering' as const,
+                        title: 'Software Engineering',
+                        desc: 'Full interface with workspace files, live diffs, and engine controls.',
+                        icon: Wrench,
+                      },
+                    ].map(({ id, title, desc, icon: Icon }) => {
+                      const selected = settings.interfaceLayout === id;
+                      return (
+                        <button
+                          key={id}
+                          onClick={() => onUpdateSettings({ interfaceLayout: id })}
+                          className={`rounded-xl border p-4 text-left transition ${
+                            selected
+                              ? 'border-blue-500/70 bg-blue-500/[0.06]'
+                              : 'border-white/[0.08] bg-white/[0.02] hover:border-white/[0.15]'
+                          }`}
+                        >
+                          <Icon size={16} className={selected ? 'text-blue-400' : 'text-zinc-400'} />
+                          <div className="mt-2.5 text-[13px] font-medium text-zinc-100">{title}</div>
+                          <div className="mt-1 text-[11.5px] leading-relaxed text-zinc-500">{desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                <section className="space-y-3 border-t border-white/[0.06] pt-5">
+                  <h3 className="text-[12.5px] font-medium text-zinc-200">Permissions</h3>
+                  <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.02] px-4 py-3">
+                    <div>
+                      <div className="text-[13px] text-zinc-200">This computer</div>
+                      <div className="text-[11.5px] text-zinc-500">
+                        Controls whether file writes/edits require approval before running.
+                      </div>
+                    </div>
+                    <select
+                      value={settings.permissionMode}
+                      onChange={(e) =>
+                        onUpdateSettings({ permissionMode: e.target.value as 'ask' | 'turbo' })
+                      }
+                      className="rounded-lg border border-white/[0.1] bg-[#16161b] px-3 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                    >
+                      <option value="ask">Ask</option>
+                      <option value="turbo">Turbo</option>
+                    </select>
+                  </div>
+                </section>
+
+                <section className="space-y-3 border-t border-white/[0.06] pt-5">
+                  <h3 className="text-[12.5px] font-medium text-zinc-200">Input Box</h3>
+                  <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.02] px-4 py-3">
+                    <div>
+                      <div className="text-[13px] text-zinc-200">Send message</div>
+                      <div className="text-[11.5px] text-zinc-500">
+                        Choose which key sends a message in the chat composer.
+                      </div>
+                    </div>
+                    <div className="flex rounded-lg border border-white/[0.1] bg-[#16161b] p-0.5 text-[11.5px]">
+                      {(['enter', 'ctrl+enter'] as const).map((k) => (
+                        <button
+                          key={k}
+                          onClick={() => onUpdateSettings({ sendKey: k })}
+                          className={`rounded-md px-2.5 py-1 transition ${
+                            settings.sendKey === k ? 'bg-white/[0.12] text-white' : 'text-zinc-500'
+                          }`}
+                        >
+                          {k === 'enter' ? 'Enter' : 'Ctrl+Enter'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </section>
+              </div>
+            )}
+
+            {/* APPEARANCE */}
+            {activeTab === 'appearance' && (
+              <div className="space-y-5">
+                <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-4">
+                  <label className="block text-[12.5px] font-medium text-zinc-200">Greeting Name</label>
+                  <p className="mt-0.5 text-[11.5px] text-zinc-500">Shown on the home canvas.</p>
+                  <input
+                    value={settings.userName}
+                    onChange={(e) => onUpdateSettings({ userName: e.target.value })}
+                    className="mt-2.5 w-64 rounded-lg border border-white/[0.1] bg-[#16161b] px-3 py-1.5 text-[13px] text-zinc-100 focus:border-blue-500/60 focus:outline-none"
+                  />
+                </div>
+
+                <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-4">
+                  <div className="text-[12.5px] font-medium text-zinc-200">Accent Theme</div>
+                  <div className="mt-3 flex gap-2.5">
+                    {(
+                      [
+                        { id: 'blue', label: 'Electric Blue', swatch: 'bg-blue-500' },
+                        { id: 'silver', label: 'Obsidian Silver', swatch: 'bg-zinc-300' },
+                        { id: 'violet', label: 'Nebula Violet', swatch: 'bg-violet-500' },
+                        { id: 'emerald', label: 'Emerald', swatch: 'bg-emerald-500' },
+                      ] as const
+                    ).map((a) => (
+                      <button
+                        key={a.id}
+                        onClick={() => onUpdateSettings({ accentColor: a.id })}
+                        className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[12px] transition ${
+                          settings.accentColor === a.id
+                            ? 'border-white/[0.28] bg-white/[0.08] text-white'
+                            : 'border-white/[0.08] bg-white/[0.02] text-zinc-400 hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        <span className={`h-2.5 w-2.5 rounded-full ${a.swatch}`} />
+                        {a.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* MODELS & STANDALONE ENGINE */}
+            {activeTab === 'models' && (
+              <div className="space-y-6">
+                {/* 1. Standalone llama.cpp Vulkan Engine Card */}
+                <section className="rounded-xl border border-white/[0.09] bg-white/[0.02] p-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-[13.5px] font-medium text-zinc-100">
+                          Standalone llama.cpp Engine (Vulkan)
+                        </h3>
+                        {engineStatus?.installed ? (
+                          <span className="flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-300">
+                            <Check size={10} /> Installed
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-300">
+                            Setup Required
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-[11.5px] text-zinc-500">
+                        Downloads official <span className="font-mono text-zinc-400">win-vulkan-x64</span> binaries
+                        from <span className="text-zinc-400">ggml-org/llama.cpp</span>. Works directly on AMD Radeon
+                        8060S, NVIDIA, and Intel GPUs with zero Ollama or LM Studio needed.
+                      </p>
+                      {engineStatus?.hardware && (
+                        <p className="mt-1.5 text-[11px] text-zinc-500">
+                          Detected: <span className="text-zinc-300">{engineStatus.hardware.cpuName}</span> ·{' '}
+                          {engineStatus.hardware.totalRamGB} GB OS-visible RAM
+                        </p>
+                      )}
+                    </div>
+
+                    {isEngineDownloading ? (
+                      <button
+                        onClick={onCancelEngineInstall}
+                        className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[12px] text-rose-200 hover:bg-rose-500/20"
+                      >
+                        Cancel
+                      </button>
+                    ) : (
+                      <button
+                        onClick={onInstallEngine}
+                        className="flex shrink-0 items-center gap-1.5 rounded-lg bg-zinc-100 px-3 py-1.5 text-[12px] font-medium text-zinc-950 transition hover:bg-white"
+                      >
+                        <Download size={13} />
+                        {engineStatus?.installed ? 'Update Engine' : 'Install Vulkan Engine'}
+                      </button>
+                    )}
+                  </div>
+
+                  {engineDownload && (
+                    <div className="mt-3 space-y-1">
+                      <div className="flex justify-between text-[11px] text-zinc-400">
+                        <span>{engineDownload.label}</span>
+                        <span>
+                          {engineDownload.status === 'extracting'
+                            ? 'Extracting...'
+                            : engineDownload.status === 'done'
+                            ? 'Ready!'
+                            : engineDownload.status === 'error'
+                            ? engineDownload.error || 'Error'
+                            : engineDownload.totalBytes
+                            ? `${Math.round((engineDownload.receivedBytes / engineDownload.totalBytes) * 100)}% (${formatBytes(engineDownload.speedBps)}/s)`
+                            : formatBytes(engineDownload.receivedBytes)}
+                        </span>
+                      </div>
+                      {engineDownload.totalBytes > 0 && engineDownload.status === 'downloading' && (
+                        <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.08]">
+                          <div
+                            className="h-full rounded-full bg-blue-500 transition-all"
+                            style={{
+                              width: `${Math.min(100, Math.round((engineDownload.receivedBytes / engineDownload.totalBytes) * 100))}%`,
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Tuning row */}
+                  <div className="mt-4 grid grid-cols-3 gap-3 border-t border-white/[0.06] pt-3">
+                    <label className="text-[11px] text-zinc-400">
+                      Context Limit
+                      <select
+                        value={settings.contextSize}
+                        onChange={(e) => onUpdateSettings({ contextSize: Number(e.target.value) })}
+                        className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                      >
+                        <option value={8192}>8k tokens</option>
+                        <option value={16384}>16k tokens (Recommended)</option>
+                        <option value={32768}>32k tokens</option>
+                        <option value={65536}>64k tokens</option>
+                      </select>
+                    </label>
+
+                    <label className="text-[11px] text-zinc-400">
+                      KV Cache Quant
+                      <select
+                        value={settings.kvCacheQuant}
+                        onChange={(e) =>
+                          onUpdateSettings({ kvCacheQuant: e.target.value as 'f16' | 'q8_0' | 'q4_0' })
+                        }
+                        className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                      >
+                        <option value="q8_0">Q8_0 (Best balance)</option>
+                        <option value="q4_0">Q4_0 (Lowest memory)</option>
+                        <option value="f16">F16 (Full precision)</option>
+                      </select>
+                    </label>
+
+                    <label className="flex flex-col justify-end text-[11px] text-zinc-400">
+                      <span className="mb-1 flex items-center gap-2 rounded-lg border border-white/[0.08] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200">
+                        <input
+                          type="checkbox"
+                          checked={settings.flashAttn}
+                          onChange={(e) => onUpdateSettings({ flashAttn: e.target.checked })}
+                          className="accent-blue-500"
+                        />
+                        Flash Attention
+                      </span>
+                    </label>
+                  </div>
+                </section>
+
+                {/* 2. Fast & Thinking Slot Mapping */}
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[13px] font-medium text-zinc-200">Model Slots (Fast &amp; Thinking)</h3>
+                    <button
+                      onClick={onImportLocalGguf}
+                      className="flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-[11.5px] text-zinc-200 hover:bg-white/[0.08]"
+                    >
+                      <FolderPlus size={12.5} />
+                      Import Local .gguf
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 text-[11.5px] text-zinc-400">
+                      Fast Mode Model (direct edits)
+                      <select
+                        value={settings.fastModelId || ''}
+                        onChange={(e) => onUpdateSettings({ fastModelId: e.target.value || null })}
+                        className="mt-1.5 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                      >
+                        <option value="">None selected</option>
+                        {installedModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 text-[11.5px] text-zinc-400">
+                      Thinking Mode Model (&lt;think&gt; reasoning)
+                      <select
+                        value={settings.thinkingModelId || ''}
+                        onChange={(e) => onUpdateSettings({ thinkingModelId: e.target.value || null })}
+                        className="mt-1.5 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                      >
+                        <option value="">Use Fast Model</option>
+                        {installedModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                            {m.supportsThinking ? ' (Thinking)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                </section>
+
+                {/* 3. Installed Local Models */}
+                {installedModels.length > 0 && (
+                  <section className="space-y-2">
+                    <h3 className="text-[13px] font-medium text-zinc-200">Installed Models</h3>
+                    {installedModels.map((m) => (
+                      <div
+                        key={m.id}
+                        className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-[12.5px] font-medium text-zinc-200">
+                            <HardDrive size={12.5} className="text-zinc-500" />
+                            <span className="truncate">{m.name}</span>
+                            {m.supportsThinking && (
+                              <span className="rounded bg-violet-500/15 px-1.5 py-[1px] text-[9.5px] text-violet-300">
+                                Hybrid Think
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500">
+                            {formatBytes(m.sizeBytes)} · {m.filePath}
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => onRemoveModel(m.id, m.source === 'catalog')}
+                          title={m.source === 'catalog' ? 'Delete downloaded GGUF' : 'Remove from list'}
+                          className="ml-2 rounded-lg p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
+                        >
+                          <Trash2 size={13.5} />
+                        </button>
+                      </div>
+                    ))}
+                  </section>
+                )}
+
+                {/* 4. Curated Hugging Face GGUF Catalog */}
+                <section className="space-y-2.5">
+                  <h3 className="text-[13px] font-medium text-zinc-200">Curated GGUF Catalog (Hugging Face)</h3>
+                  <div className="space-y-2">
+                    {catalog.map((entry) => {
+                      const isInstalled = installedModels.some((m) => m.catalogId === entry.id);
+                      const dl = downloads[entry.id];
+                      const isDl = dl && dl.status === 'downloading';
+
+                      return (
+                        <div
+                          key={entry.id}
+                          className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[13px] font-medium text-zinc-100">{entry.name}</span>
+                                <span className="rounded bg-white/[0.06] px-1.5 py-[1px] text-[10px] text-zinc-400">
+                                  {entry.sizeGB} GB
+                                </span>
+                                {entry.supportsThinking && (
+                                  <span className="rounded bg-violet-500/15 px-1.5 py-[1px] text-[10px] text-violet-300">
+                                    Fast + Think
+                                  </span>
+                                )}
+                                {entry.recommended && (
+                                  <span className="rounded bg-blue-500/15 px-1.5 py-[1px] text-[10px] text-blue-300">
+                                    Recommended
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-1 text-[11.5px] text-zinc-400">{entry.description}</p>
+                              <p className="mt-0.5 text-[10.5px] text-zinc-500">{entry.ramHint}</p>
+                            </div>
+
+                            <div className="shrink-0">
+                              {isInstalled ? (
+                                <span className="flex items-center gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5 text-[11.5px] text-emerald-300">
+                                  <Check size={12} /> Installed
+                                </span>
+                              ) : isDl ? (
+                                <button
+                                  onClick={() => onCancelDownload(entry.id)}
+                                  className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11.5px] text-rose-200 hover:bg-rose-500/20"
+                                >
+                                  <Loader2 size={12} className="animate-spin" />
+                                  Cancel
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => onDownloadModel(entry.id)}
+                                  className="flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-white/[0.06] px-2.5 py-1.5 text-[11.5px] font-medium text-zinc-100 transition hover:bg-white/[0.12]"
+                                >
+                                  <Download size={12} />
+                                  Download
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {dl && dl.status === 'downloading' && (
+                            <div className="mt-2.5 space-y-1">
+                              <div className="flex justify-between text-[10.5px] text-zinc-400">
+                                <span>
+                                  {formatBytes(dl.receivedBytes)} / {dl.totalBytes ? formatBytes(dl.totalBytes) : '?'}
+                                </span>
+                                <span>
+                                  {dl.totalBytes ? `${Math.round((dl.receivedBytes / dl.totalBytes) * 100)}%` : ''} ·{' '}
+                                  {formatBytes(dl.speedBps)}/s
+                                </span>
+                              </div>
+                              <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.08]">
+                                <div
+                                  className="h-full rounded-full bg-blue-500 transition-all"
+                                  style={{
+                                    width: `${dl.totalBytes ? Math.min(100, Math.round((dl.receivedBytes / dl.totalBytes) * 100)) : 5}%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {dl && dl.status === 'error' && (
+                            <div className="mt-2 text-[11px] text-rose-300">{dl.error}</div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {/* 5. Optional External OpenAI-Compatible Endpoint */}
+                <section className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="text-[13px] font-medium text-zinc-200">
+                        Optional External OpenAI-Compatible API
+                      </h3>
+                      <p className="text-[11px] text-zinc-500">
+                        Not needed for standalone mode — optional fallback for remote GPUs, Ollama, LM Studio, or cloud APIs.
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.externalEnabled}
+                      onChange={(e) => onUpdateSettings({ externalEnabled: e.target.checked })}
+                      className="h-4 w-4 accent-blue-500"
+                    />
+                  </div>
+                  {settings.externalEnabled && (
+                    <div className="mt-3 grid grid-cols-2 gap-3 border-t border-white/[0.06] pt-3 text-[11.5px] text-zinc-400">
+                      <label>
+                        Base URL
+                        <input
+                          value={settings.externalBaseUrl}
+                          onChange={(e) => onUpdateSettings({ externalBaseUrl: e.target.value })}
+                          placeholder="http://127.0.0.1:11434/v1"
+                          className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                        />
+                      </label>
+                      <label>
+                        API Key (optional)
+                        <input
+                          type="password"
+                          value={settings.externalApiKey}
+                          onChange={(e) => onUpdateSettings({ externalApiKey: e.target.value })}
+                          className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                        />
+                      </label>
+                      <label>
+                        Fast Model ID
+                        <input
+                          value={settings.externalFastModel}
+                          onChange={(e) => onUpdateSettings({ externalFastModel: e.target.value })}
+                          className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                        />
+                      </label>
+                      <label>
+                        Thinking Model ID
+                        <input
+                          value={settings.externalThinkingModel}
+                          onChange={(e) => onUpdateSettings({ externalThinkingModel: e.target.value })}
+                          className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {/* ENVIRONMENT */}
+            {activeTab === 'environment' && (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
+                  <div className="flex items-center justify-between">
+                    <div className="text-[13px] font-medium text-zinc-200">PowerShell &amp; SSH Hosts</div>
+                    <span className="rounded bg-white/[0.07] px-2 py-0.5 text-[10px] text-zinc-400">
+                      Coming in v2
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[12px] text-zinc-500">
+                    v1 focuses cleanly on fast local workspace &amp; file agent operations with diffs and 1-click Undo.
+                    Permissioned PowerShell commands and saved SSH hosts (AWS `.pem` / key auth) are slated for v2.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* BROWSER (matching Purav's Browser settings screenshot) */}
+            {activeTab === 'browser' && (
+              <div className="space-y-5">
+                <section className="space-y-3">
+                  <h3 className="text-[12.5px] font-medium text-zinc-200">Built-in Browser</h3>
+                  <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.02] px-4 py-3">
+                    <div>
+                      <div className="text-[13px] text-zinc-200">Open links in</div>
+                      <div className="text-[11.5px] text-zinc-500">
+                        Choose where links open by default when clicked.
+                      </div>
+                    </div>
+                    <div className="flex rounded-lg border border-white/[0.1] bg-[#16161b] p-0.5 text-[11.5px]">
+                      <button
+                        onClick={() => onUpdateSettings({ openLinksIn: 'external' })}
+                        className={`rounded-md px-2.5 py-1 ${
+                          settings.openLinksIn === 'external' ? 'bg-white/[0.12] text-white' : 'text-zinc-500'
+                        }`}
+                      >
+                        External Browser
+                      </button>
+                      <button
+                        onClick={() => onUpdateSettings({ openLinksIn: 'builtin' })}
+                        className={`rounded-md px-2.5 py-1 ${
+                          settings.openLinksIn === 'builtin' ? 'bg-white/[0.12] text-white' : 'text-zinc-500'
+                        }`}
+                      >
+                        Built-in Browser
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.02] px-4 py-3">
+                    <div className="min-w-0 pr-4">
+                      <div className="text-[13px] text-zinc-200">Download location</div>
+                      <div className="truncate font-mono text-[11.5px] text-zinc-500">
+                        {settings.downloadLocation}
+                      </div>
+                    </div>
+                    <button
+                      onClick={async () => {
+                        const folder = await window.aetherity.dialog.pickFolder();
+                        if (folder) onUpdateSettings({ downloadLocation: folder });
+                      }}
+                      className="rounded-lg border border-white/[0.1] bg-white/[0.05] px-3 py-1.5 text-[12px] text-zinc-200 hover:bg-white/[0.1]"
+                    >
+                      Change...
+                    </button>
+                  </div>
+                </section>
+
+                <section className="space-y-2 border-t border-white/[0.06] pt-5">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[12.5px] font-medium text-zinc-200">Browser Subagent</h3>
+                    <span className="rounded bg-white/[0.07] px-2 py-0.5 text-[10px] text-zinc-400">
+                      Actuation in v2
+                    </span>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-4 text-[12px] text-zinc-500">
+                    The embedded Chromium agentic browser subagent (no separate browser install needed) will read
+                    allowed/denied URL rules configured here in v2.
+                  </div>
+                </section>
+              </div>
+            )}
+
+            {/* CONVERSATIONS */}
+            {activeTab === 'conversations' && (
+              <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
+                <div className="text-[13px] font-medium text-zinc-200">Local History</div>
+                <p className="mt-1 text-[12px] text-zinc-500">
+                  {conversationCount} conversation{conversationCount === 1 ? '' : 's'} stored locally on this computer
+                  with full edit checkpoints. Zero telemetry, zero cloud sync.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

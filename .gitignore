@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-electron/
+release/
+out/
+
+# Local AI runtime & weights (never commit multi-GB models or binaries!)
+engine/
+models/
+*.gguf
+*.bin
+llama-server.exe
+
+# User data & environment
+.env
+.env.*
+!.env.example
+*.log
+user-data/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
