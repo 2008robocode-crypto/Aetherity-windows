@@ -27,34 +27,20 @@ Most local AI tools on Windows force you into either a cramped chat window where
 | Thinking / hybrid | `Qwen3-30B-A3B` | `IQ4_XS` / `Q4_K_M` | Supports `enable_thinking` toggle for `<think>` reasoning |
 | Compact companion (16 GB) | `Qwen2.5-Coder-14B-Instruct` / `Qwen3-14B` | `Q4_K_M` (~9 GB) | Fast daily driver for tighter VRAM budgets |
 
-## Roadmap (v0.3+)
+## Installation & Usage
+
+1. Download **`Aetherity-v1.0.0-Windows-x64.zip`** from the [Releases](https://github.com/2008robocode-crypto/Aetherity-windows/releases) page and extract it.
+2. Run **`Aetherity-Setup-1.0.0.exe`** to install Aetherity (or run `Aetherity-Unpacked\Aetherity.exe` directly).
+3. Inside Aetherity, click **Setup Local Engine → Install Vulkan Engine** (or **Settings → Models**), then download your preferred GGUF model (e.g. `Qwen3-Coder 30B A3B`).
+4. Click **No Project** in the composer to open any local folder and start editing!
+
+> **Requirements:** Windows 10/11 (64-bit). No Node.js, Ollama, or LM Studio required.
+
+## Roadmap (v1.1+)
 
 - [ ] Local voice dictation (Whisper)
-- [ ] Scheduled automations & MCP / plugin support
+- [ ] Full stdio MCP client runtime
 - [ ] Auto-updater & signed GitHub Releases
-
-## Development
-
-**Requirements:** Node.js 20+ (Windows 10/11 recommended for Vulkan `llama-server`).
-
-```bash
-git clone https://github.com/2008robocode-crypto/Aetherity-windows.git
-cd Aetherity-windows
-npm install
-npm run dev
-```
-
-To build for production:
-
-```bash
-npm run build
-```
-
-To package standalone Windows `.exe` builds (installer + portable) into `release/`:
-
-```bash
-npm run dist:win
-```
 
 ## Contributing
 
