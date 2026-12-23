@@ -1,6 +1,6 @@
 {
   "name": "aetherity",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Aetherity — Standalone local agentic desktop IDE with bundled llama.cpp Vulkan engine",
   "main": "dist-electron/main.js",
   "scripts": {

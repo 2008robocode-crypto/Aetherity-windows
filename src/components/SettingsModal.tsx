@@ -7,9 +7,12 @@ import {
   FolderPlus,
   Globe,
   HardDrive,
+  KeyRound,
   Loader2,
   Palette,
+  Plus,
   Search,
+  Server,
   Settings,
   Terminal,
   Trash2,
@@ -23,6 +26,7 @@ import {
   EngineStatus,
   InstalledModel,
   ModelCatalogEntry,
+  SshHost,
   formatBytes,
 } from '../types';
 
@@ -42,6 +46,9 @@ interface SettingsModalProps {
   onCancelDownload: (id: string) => void;
   onImportLocalGguf: () => void;
   onRemoveModel: (modelId: string, deleteFile: boolean) => void;
+  onStartModel: (modelId: string) => void;
+  onStopEngine: () => void;
+  onBrowseEngineExe: () => void;
 }
 
 const TABS = [
@@ -69,9 +76,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onCancelDownload,
   onImportLocalGguf,
   onRemoveModel,
+  onStartModel,
+  onStopEngine,
+  onBrowseEngineExe,
 }) => {
   const [activeTab, setActiveTab] = useState(initialTab);
   const [search, setSearch] = useState('');
+  const [newHost, setNewHost] = useState({ label: '', host: '', port: '22', username: 'ubuntu', keyPath: '' });
+  const [sshTestResult, setSshTestResult] = useState<Record<string, string>>({});
+  const [externalTestMsg, setExternalTestMsg] = useState<string | null>(null);
+  const [newAllowRule, setNewAllowRule] = useState('');
+  const [newDenyRule, setNewDenyRule] = useState('');
+
+  const addSshHost = () => {
+    if (!newHost.label.trim() || !newHost.host.trim()) return;
+    const item: SshHost = {
+      id: `ssh-${Date.now()}`,
+      label: newHost.label.trim(),
+      host: newHost.host.trim(),
+      port: parseInt(newHost.port, 10) || 22,
+      username: newHost.username.trim(),
+      keyPath: newHost.keyPath.trim(),
+    };
+    onUpdateSettings({ sshHosts: [...settings.sshHosts, item] });
+    setNewHost({ label: '', host: '', port: '22', username: 'ubuntu', keyPath: '' });
+  };
+
+  const importSshHosts = async () => {
+    const found = await window.aetherity.ssh.importConfig();
+    if (found.length === 0) {
+      setSshTestResult((prev) => ({ ...prev, _import: 'No hosts found in ~/.ssh/config' }));
+      return;
+    }
+    const existingLabels = new Set(settings.sshHosts.map((h) => h.label.toLowerCase()));
+    const fresh = found.filter((h) => !existingLabels.has(h.label.toLowerCase()));
+    onUpdateSettings({ sshHosts: [...settings.sshHosts, ...fresh] });
+    setSshTestResult((prev) => ({
+      ...prev,
+      _import: `Imported ${fresh.length} host(s) from ~/.ssh/config`,
+    }));
+  };
+
+  const testSshHost = async (host: SshHost) => {
+    setSshTestResult((prev) => ({ ...prev, [host.id]: 'Testing...' }));
+    const res = await window.aetherity.ssh.test(host);
+    setSshTestResult((prev) => ({
+      ...prev,
+      [host.id]: res.exitCode === 0 ? `Connected: ${res.stdout.split('\n').pop() || 'OK'}` : `Failed: ${res.stderr || `exit ${res.exitCode}`}`,
+    }));
+  };
 
   const filteredTabs = TABS.filter(
     (t) => !search.trim() || t.label.toLowerCase().includes(search.toLowerCase())
@@ -125,7 +178,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </nav>
 
           <div className="mt-2 border-t border-white/[0.06] pt-2.5 px-2 text-[11px] text-zinc-500">
-            <div className="font-medium text-zinc-300">Aetherity v0.1.0</div>
+            <div className="font-medium text-zinc-300">Aetherity v1.0.0</div>
             <div className="truncate text-[10.5px] text-zinc-600">Standalone · llama.cpp Vulkan</div>
           </div>
         </div>
@@ -200,13 +253,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div>
                       <div className="text-[13px] text-zinc-200">This computer</div>
                       <div className="text-[11.5px] text-zinc-500">
-                        Controls whether file writes/edits require approval before running.
+                        Controls approval for local file edits and PowerShell commands.
                       </div>
                     </div>
                     <select
                       value={settings.permissionMode}
                       onChange={(e) =>
                         onUpdateSettings({ permissionMode: e.target.value as 'ask' | 'turbo' })
+                      }
+                      className="rounded-lg border border-white/[0.1] bg-[#16161b] px-3 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                    >
+                      <option value="ask">Ask</option>
+                      <option value="turbo">Turbo</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.02] px-4 py-3">
+                    <div>
+                      <div className="text-[13px] text-zinc-200">Remote (SSH)</div>
+                      <div className="text-[11.5px] text-zinc-500">
+                        Controls approval before running commands on saved SSH hosts.
+                      </div>
+                    </div>
+                    <select
+                      value={settings.remotePermissionMode}
+                      onChange={(e) =>
+                        onUpdateSettings({ remotePermissionMode: e.target.value as 'ask' | 'turbo' })
                       }
                       className="rounded-lg border border-white/[0.1] bg-[#16161b] px-3 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
                     >
@@ -327,15 +399,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         Cancel
                       </button>
                     ) : (
-                      <button
-                        onClick={onInstallEngine}
-                        className="flex shrink-0 items-center gap-1.5 rounded-lg bg-zinc-100 px-3 py-1.5 text-[12px] font-medium text-zinc-950 transition hover:bg-white"
-                      >
-                        <Download size={13} />
-                        {engineStatus?.installed ? 'Update Engine' : 'Install Vulkan Engine'}
-                      </button>
+                      <div className="flex shrink-0 flex-col items-end gap-1.5">
+                        <button
+                          onClick={onInstallEngine}
+                          className="flex items-center gap-1.5 rounded-lg bg-zinc-100 px-3 py-1.5 text-[12px] font-medium text-zinc-950 transition hover:bg-white"
+                        >
+                          <Download size={13} />
+                          {engineStatus?.installed ? 'Update Engine' : 'Install Vulkan Engine'}
+                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={onBrowseEngineExe}
+                            className="rounded-md border border-white/[0.1] bg-white/[0.04] px-2 py-1 text-[10.5px] text-zinc-300 hover:bg-white/[0.1]"
+                          >
+                            Browse .exe
+                          </button>
+                          <button
+                            onClick={() => window.aetherity.engine.openFolder()}
+                            className="rounded-md border border-white/[0.1] bg-white/[0.04] px-2 py-1 text-[10.5px] text-zinc-300 hover:bg-white/[0.1]"
+                          >
+                            Open Folder
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
+
+                  {engineStatus?.lastError && (
+                    <div className="mt-2.5 rounded-lg border border-rose-500/25 bg-rose-500/[0.08] px-3 py-2 text-[11.5px] text-rose-200">
+                      {engineStatus.lastError}
+                    </div>
+                  )}
 
                   {engineDownload && (
                     <div className="mt-3 space-y-1">
@@ -415,13 +509,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <section className="space-y-3">
                   <div className="flex items-center justify-between">
                     <h3 className="text-[13px] font-medium text-zinc-200">Model Slots (Fast &amp; Thinking)</h3>
-                    <button
-                      onClick={onImportLocalGguf}
-                      className="flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-[11.5px] text-zinc-200 hover:bg-white/[0.08]"
-                    >
-                      <FolderPlus size={12.5} />
-                      Import Local .gguf
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => window.aetherity.models.openFolder()}
+                        className="rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-[11.5px] text-zinc-300 hover:bg-white/[0.08]"
+                      >
+                        Open Models Folder
+                      </button>
+                      <button
+                        onClick={onImportLocalGguf}
+                        className="flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-[11.5px] text-zinc-200 hover:bg-white/[0.08]"
+                      >
+                        <FolderPlus size={12.5} />
+                        Import Local .gguf
+                      </button>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 gap-3">
@@ -464,34 +566,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {installedModels.length > 0 && (
                   <section className="space-y-2">
                     <h3 className="text-[13px] font-medium text-zinc-200">Installed Models</h3>
-                    {installedModels.map((m) => (
-                      <div
-                        key={m.id}
-                        className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 text-[12.5px] font-medium text-zinc-200">
-                            <HardDrive size={12.5} className="text-zinc-500" />
-                            <span className="truncate">{m.name}</span>
-                            {m.supportsThinking && (
-                              <span className="rounded bg-violet-500/15 px-1.5 py-[1px] text-[9.5px] text-violet-300">
-                                Hybrid Think
-                              </span>
-                            )}
+                    {installedModels.map((m) => {
+                      const isActive =
+                        engineStatus?.running && engineStatus?.activeModelId === m.id;
+                      const isLoadingThis =
+                        engineStatus?.loading && engineStatus?.activeModelId === m.id;
+                      return (
+                        <div
+                          key={m.id}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 text-[12.5px] font-medium text-zinc-200">
+                              <HardDrive size={12.5} className="text-zinc-500" />
+                              <span className="truncate">{m.name}</span>
+                              {m.supportsThinking && (
+                                <span className="rounded bg-white/[0.09] px-1.5 py-[1px] text-[9.5px] text-zinc-200">
+                                  Hybrid Think
+                                </span>
+                              )}
+                              {isActive && (
+                                <span className="rounded bg-emerald-500/15 px-1.5 py-[1px] text-[9.5px] text-emerald-300">
+                                  Loaded
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500">
+                              {formatBytes(m.sizeBytes)} · {m.filePath}
+                            </div>
                           </div>
-                          <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500">
-                            {formatBytes(m.sizeBytes)} · {m.filePath}
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {isActive || isLoadingThis ? (
+                              <button
+                                onClick={onStopEngine}
+                                className="flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20"
+                              >
+                                {isLoadingThis && <Loader2 size={11} className="animate-spin" />}
+                                Stop
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => onStartModel(m.id)}
+                                className="rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-950 hover:bg-zinc-200"
+                              >
+                                Load
+                              </button>
+                            )}
+                            <button
+                              onClick={() => onRemoveModel(m.id, m.source === 'catalog')}
+                              title={m.source === 'catalog' ? 'Delete downloaded GGUF' : 'Remove from list'}
+                              className="rounded-lg p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
+                            >
+                              <Trash2 size={13.5} />
+                            </button>
                           </div>
                         </div>
-                        <button
-                          onClick={() => onRemoveModel(m.id, m.source === 'catalog')}
-                          title={m.source === 'catalog' ? 'Delete downloaded GGUF' : 'Remove from list'}
-                          className="ml-2 rounded-lg p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
-                        >
-                          <Trash2 size={13.5} />
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </section>
                 )}
 
@@ -641,27 +772,164 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
                         />
                       </label>
+                      <div className="col-span-2 flex items-center justify-between gap-2 pt-1">
+                        <span className="truncate font-mono text-[11px] text-zinc-400">
+                          {externalTestMsg || 'Verify endpoint connectivity'}
+                        </span>
+                        <button
+                          onClick={async () => {
+                            setExternalTestMsg('Testing...');
+                            const res = await window.aetherity.external.test(
+                              settings.externalBaseUrl,
+                              settings.externalApiKey
+                            );
+                            setExternalTestMsg(
+                              res.ok
+                                ? `Connected (${res.count ?? 0} models: ${(res.sample ?? []).join(', ')})`
+                                : `Failed: ${res.error}`
+                            );
+                          }}
+                          className="shrink-0 rounded-lg border border-white/[0.12] bg-white/[0.06] px-3 py-1.5 text-[11.5px] text-zinc-100 hover:bg-white/[0.12]"
+                        >
+                          Test Connection
+                        </button>
+                      </div>
                     </div>
                   )}
                 </section>
               </div>
             )}
 
-            {/* ENVIRONMENT */}
+            {/* ENVIRONMENT — Saved SSH Hosts */}
             {activeTab === 'environment' && (
-              <div className="space-y-4">
-                <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
+              <div className="space-y-5">
+                <section className="space-y-3">
                   <div className="flex items-center justify-between">
-                    <div className="text-[13px] font-medium text-zinc-200">PowerShell &amp; SSH Hosts</div>
-                    <span className="rounded bg-white/[0.07] px-2 py-0.5 text-[10px] text-zinc-400">
-                      Coming in v2
-                    </span>
+                    <div>
+                      <h3 className="text-[13px] font-medium text-zinc-100">Saved SSH Hosts</h3>
+                      <p className="text-[11.5px] text-zinc-500">
+                        Uses native Windows OpenSSH (`ssh.exe`) with BatchMode key auth — great for EC2 `.pem` keys &amp; VPS servers.
+                      </p>
+                    </div>
+                    <button
+                      onClick={importSshHosts}
+                      className="shrink-0 rounded-lg border border-white/[0.12] bg-white/[0.05] px-2.5 py-1.5 text-[11.5px] text-zinc-200 hover:bg-white/[0.1]"
+                    >
+                      Import ~/.ssh/config
+                    </button>
                   </div>
-                  <p className="mt-1.5 text-[12px] text-zinc-500">
-                    v1 focuses cleanly on fast local workspace &amp; file agent operations with diffs and 1-click Undo.
-                    Permissioned PowerShell commands and saved SSH hosts (AWS `.pem` / key auth) are slated for v2.
-                  </p>
-                </div>
+
+                  {sshTestResult._import && (
+                    <div className="text-[11px] text-zinc-400">{sshTestResult._import}</div>
+                  )}
+
+                  {/* Saved list */}
+                  {settings.sshHosts.length > 0 && (
+                    <div className="space-y-2">
+                      {settings.sshHosts.map((h) => (
+                        <div
+                          key={h.id}
+                          className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-3.5 py-2.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 text-[12.5px] font-medium text-zinc-100">
+                                <Server size={12.5} className="text-zinc-400" />
+                                <span>{h.label}</span>
+                                <span className="font-mono text-[11px] font-normal text-zinc-500">
+                                  {h.username ? `${h.username}@` : ''}{h.host}:{h.port}
+                                </span>
+                              </div>
+                              {h.keyPath && (
+                                <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500">
+                                  Key: {h.keyPath}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <button
+                                onClick={() => testSshHost(h)}
+                                className="rounded-md border border-white/[0.1] bg-white/[0.05] px-2 py-1 text-[11px] text-zinc-200 hover:bg-white/[0.1]"
+                              >
+                                Test
+                              </button>
+                              <button
+                                onClick={() =>
+                                  onUpdateSettings({
+                                    sshHosts: settings.sshHosts.filter((x) => x.id !== h.id),
+                                  })
+                                }
+                                className="rounded-md p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          </div>
+                          {sshTestResult[h.id] && (
+                            <div className="mt-1.5 truncate font-mono text-[10.5px] text-zinc-400">
+                              {sshTestResult[h.id]}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Add host form */}
+                  <div className="space-y-2.5 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5">
+                    <div className="text-[12px] font-medium text-zinc-200">Add SSH Host</div>
+                    <div className="grid grid-cols-2 gap-2.5 text-[11.5px]">
+                      <input
+                        value={newHost.label}
+                        onChange={(e) => setNewHost((p) => ({ ...p, label: e.target.value }))}
+                        placeholder="Label (e.g. prod-ec2)"
+                        className="rounded-lg border border-white/[0.1] bg-black/35 px-2.5 py-1.5 text-zinc-200 focus:outline-none"
+                      />
+                      <input
+                        value={newHost.host}
+                        onChange={(e) => setNewHost((p) => ({ ...p, host: e.target.value }))}
+                        placeholder="Hostname or IP"
+                        className="rounded-lg border border-white/[0.1] bg-black/35 px-2.5 py-1.5 text-zinc-200 focus:outline-none"
+                      />
+                      <input
+                        value={newHost.username}
+                        onChange={(e) => setNewHost((p) => ({ ...p, username: e.target.value }))}
+                        placeholder="Username (e.g. ubuntu)"
+                        className="rounded-lg border border-white/[0.1] bg-black/35 px-2.5 py-1.5 text-zinc-200 focus:outline-none"
+                      />
+                      <input
+                        value={newHost.port}
+                        onChange={(e) => setNewHost((p) => ({ ...p, port: e.target.value }))}
+                        placeholder="Port (22)"
+                        className="rounded-lg border border-white/[0.1] bg-black/35 px-2.5 py-1.5 text-zinc-200 focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        value={newHost.keyPath}
+                        onChange={(e) => setNewHost((p) => ({ ...p, keyPath: e.target.value }))}
+                        placeholder="Private key path (.pem / id_ed25519) — optional"
+                        className="min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-black/35 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-200 focus:outline-none"
+                      />
+                      <button
+                        onClick={async () => {
+                          const picked = await window.aetherity.ssh.pickKeyFile();
+                          if (picked) setNewHost((p) => ({ ...p, keyPath: picked }));
+                        }}
+                        className="flex shrink-0 items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.05] px-2.5 py-1.5 text-[11.5px] text-zinc-200 hover:bg-white/[0.1]"
+                      >
+                        <KeyRound size={12} /> Browse
+                      </button>
+                      <button
+                        onClick={addSshHost}
+                        disabled={!newHost.label.trim() || !newHost.host.trim()}
+                        className="flex shrink-0 items-center gap-1 rounded-lg bg-white px-3 py-1.5 text-[11.5px] font-medium text-zinc-950 hover:bg-zinc-200 disabled:opacity-40"
+                      >
+                        <Plus size={12} /> Add
+                      </button>
+                    </div>
+                  </div>
+                </section>
               </div>
             )}
 
@@ -716,16 +984,127 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </section>
 
-                <section className="space-y-2 border-t border-white/[0.06] pt-5">
+                <section className="space-y-3 border-t border-white/[0.06] pt-5">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-[12.5px] font-medium text-zinc-200">Browser Subagent</h3>
-                    <span className="rounded bg-white/[0.07] px-2 py-0.5 text-[10px] text-zinc-400">
-                      Actuation in v2
-                    </span>
+                    <div>
+                      <h3 className="text-[12.5px] font-medium text-zinc-200">Browser Subagent Actuation Rules</h3>
+                      <p className="text-[11.5px] text-zinc-500">
+                        Runs directly inside the built-in Chromium Web tab — no separate browser install needed.
+                      </p>
+                    </div>
+                    <label className="flex items-center gap-2 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-[11.5px] text-zinc-200">
+                      <input
+                        type="checkbox"
+                        checked={settings.browserAllowAll}
+                        onChange={(e) => onUpdateSettings({ browserAllowAll: e.target.checked })}
+                        className="accent-white"
+                      />
+                      Allow all sites
+                    </label>
                   </div>
-                  <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-4 text-[12px] text-zinc-500">
-                    The embedded Chromium agentic browser subagent (no separate browser install needed) will read
-                    allowed/denied URL rules configured here in v2.
+
+                  <div className="grid grid-cols-2 gap-3">
+                    {/* Allowed URLs */}
+                    <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+                      <div className="mb-2 text-[11.5px] font-medium text-zinc-200">Allowed domains</div>
+                      <div className="mb-2 flex gap-1.5">
+                        <input
+                          value={newAllowRule}
+                          onChange={(e) => setNewAllowRule(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && newAllowRule.trim()) {
+                              onUpdateSettings({ allowedUrls: [...settings.allowedUrls, newAllowRule.trim()] });
+                              setNewAllowRule('');
+                            }
+                          }}
+                          placeholder="e.g. docs.rs"
+                          className="min-w-0 flex-1 rounded-md border border-white/[0.1] bg-black/35 px-2 py-1 font-mono text-[11px] text-zinc-200 focus:outline-none"
+                        />
+                        <button
+                          onClick={() => {
+                            if (!newAllowRule.trim()) return;
+                            onUpdateSettings({ allowedUrls: [...settings.allowedUrls, newAllowRule.trim()] });
+                            setNewAllowRule('');
+                          }}
+                          className="rounded-md bg-white/[0.1] px-2 text-[11px] text-white hover:bg-white/[0.18]"
+                        >
+                          Add
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {settings.allowedUrls.map((u) => (
+                          <span
+                            key={u}
+                            className="inline-flex items-center gap-1 rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-200"
+                          >
+                            {u}
+                            <button
+                              onClick={() =>
+                                onUpdateSettings({
+                                  allowedUrls: settings.allowedUrls.filter((x) => x !== u),
+                                })
+                              }
+                              className="text-zinc-500 hover:text-white"
+                            >
+                              <X size={10} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Denied URLs */}
+                    <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+                      <div className="mb-2 text-[11.5px] font-medium text-zinc-200">Denied domains</div>
+                      <div className="mb-2 flex gap-1.5">
+                        <input
+                          value={newDenyRule}
+                          onChange={(e) => setNewDenyRule(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && newDenyRule.trim()) {
+                              onUpdateSettings({ deniedUrls: [...settings.deniedUrls, newDenyRule.trim()] });
+                              setNewDenyRule('');
+                            }
+                          }}
+                          placeholder="e.g. bank.com"
+                          className="min-w-0 flex-1 rounded-md border border-white/[0.1] bg-black/35 px-2 py-1 font-mono text-[11px] text-zinc-200 focus:outline-none"
+                        />
+                        <button
+                          onClick={() => {
+                            if (!newDenyRule.trim()) return;
+                            onUpdateSettings({ deniedUrls: [...settings.deniedUrls, newDenyRule.trim()] });
+                            setNewDenyRule('');
+                          }}
+                          className="rounded-md bg-white/[0.1] px-2 text-[11px] text-white hover:bg-white/[0.18]"
+                        >
+                          Add
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {settings.deniedUrls.length === 0 ? (
+                          <span className="text-[10.5px] text-zinc-600">No denied sites.</span>
+                        ) : (
+                          settings.deniedUrls.map((u) => (
+                            <span
+                              key={u}
+                              className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-rose-200"
+                            >
+                              {u}
+                              <button
+                                onClick={() =>
+                                  onUpdateSettings({
+                                    deniedUrls: settings.deniedUrls.filter((x) => x !== u),
+                                  })
+                                }
+                                className="text-rose-300/70 hover:text-white"
+                              >
+                                <X size={10} />
+                              </button>
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    </div>
                   </div>
                 </section>
               </div>

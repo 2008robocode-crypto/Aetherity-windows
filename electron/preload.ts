@@ -2,6 +2,9 @@ import { contextBridge, ipcRenderer } from 'electron';
 import {
   AgentStreamEvent,
   AppSettings,
+  BrowserCommandRequest,
+  BrowserCommandResult,
+  CommandResult,
   Conversation,
   DownloadProgress,
   EngineStatus,
@@ -9,6 +12,8 @@ import {
   InstalledModel,
   ModelCatalogEntry,
   ProjectRef,
+  SshHost,
+  TerminalEntry,
   ThinkingMode,
 } from './types';
 
@@ -56,6 +61,29 @@ const api = {
     revert: (conversationId: string, checkpointId: string): Promise<Conversation> =>
       ipcRenderer.invoke('checkpoint:revert', conversationId, checkpointId),
   },
+  terminal: {
+    run: (command: string, cwd: string | null): Promise<TerminalEntry> =>
+      ipcRenderer.invoke('terminal:run', command, cwd),
+    onEntry: (cb: (entry: TerminalEntry) => void) => {
+      const listener = (_e: unknown, entry: TerminalEntry) => cb(entry);
+      ipcRenderer.on('terminal:entry', listener);
+      return () => ipcRenderer.removeListener('terminal:entry', listener);
+    },
+  },
+  ssh: {
+    importConfig: (): Promise<SshHost[]> => ipcRenderer.invoke('ssh:importConfig'),
+    test: (host: SshHost): Promise<CommandResult> => ipcRenderer.invoke('ssh:test', host),
+    pickKeyFile: (): Promise<string | null> => ipcRenderer.invoke('dialog:pickKeyFile'),
+  },
+  browser: {
+    onCommand: (cb: (req: BrowserCommandRequest) => void) => {
+      const listener = (_e: unknown, req: BrowserCommandRequest) => cb(req);
+      ipcRenderer.on('browser:command', listener);
+      return () => ipcRenderer.removeListener('browser:command', listener);
+    },
+    sendResult: (res: BrowserCommandResult): Promise<void> =>
+      ipcRenderer.invoke('browser:result', res),
+  },
   models: {
     catalog: (): Promise<ModelCatalogEntry[]> => ipcRenderer.invoke('models:catalog'),
     installed: (): Promise<InstalledModel[]> => ipcRenderer.invoke('models:installed'),
@@ -65,11 +93,14 @@ const api = {
     importLocal: (): Promise<InstalledModel | null> => ipcRenderer.invoke('models:importLocal'),
     remove: (modelId: string, deleteFile: boolean): Promise<InstalledModel[]> =>
       ipcRenderer.invoke('models:remove', modelId, deleteFile),
+    openFolder: (): Promise<string> => ipcRenderer.invoke('models:openFolder'),
   },
   engine: {
     status: (): Promise<EngineStatus> => ipcRenderer.invoke('engine:status'),
     install: (): Promise<string> => ipcRenderer.invoke('engine:install'),
     cancelInstall: (): Promise<void> => ipcRenderer.invoke('engine:cancelInstall'),
+    openFolder: (): Promise<string> => ipcRenderer.invoke('engine:openFolder'),
+    browseExe: (): Promise<EngineStatus | null> => ipcRenderer.invoke('engine:browseExe'),
     start: (modelId: string): Promise<EngineStatus> => ipcRenderer.invoke('engine:start', modelId),
     stop: (): Promise<EngineStatus> => ipcRenderer.invoke('engine:stop'),
     onStatus: (cb: (status: EngineStatus) => void) => {
@@ -77,6 +108,13 @@ const api = {
       ipcRenderer.on('engine:status', listener);
       return () => ipcRenderer.removeListener('engine:status', listener);
     },
+  },
+  external: {
+    test: (
+      baseUrl: string,
+      apiKey: string
+    ): Promise<{ ok: boolean; count?: number; sample?: string[]; error?: string }> =>
+      ipcRenderer.invoke('external:test', baseUrl, apiKey),
   },
   downloads: {
     onProgress: (cb: (p: DownloadProgress) => void) => {

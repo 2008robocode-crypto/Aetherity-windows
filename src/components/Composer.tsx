@@ -39,6 +39,7 @@ interface ComposerProps {
   onSelectProject: (path: string | null) => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onOpenModels: () => void;
+  onOpenPaneTab: (tab: 'terminal' | 'browser') => void;
   onNotify: (msg: string) => void;
 }
 
@@ -55,6 +56,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onSelectProject,
   onUpdateSettings,
   onOpenModels,
+  onOpenPaneTab,
   onNotify,
 }) => {
   const [text, setText] = useState('');
@@ -231,28 +233,22 @@ export const Composer: React.FC<ComposerProps> = ({
           <button
             onClick={() => {
               setPlusOpen(false);
-              onNotify('Shell / SSH actions are planned for Aetherity v2.');
+              onOpenPaneTab('terminal');
             }}
-            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12.5px] text-zinc-400 hover:bg-white/[0.06]"
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[12.5px] text-zinc-200 hover:bg-white/[0.08]"
           >
-            <span className="flex items-center gap-2.5">
-              <TerminalSquare size={14} className="text-zinc-500" />
-              Actions / SSH
-            </span>
-            <span className="text-[10px] text-zinc-600">v2</span>
+            <TerminalSquare size={14} className="text-zinc-300" />
+            Terminal / SSH
           </button>
           <button
             onClick={() => {
               setPlusOpen(false);
-              onNotify('Built-in Agentic Browser is planned for Aetherity v2.');
+              onOpenPaneTab('browser');
             }}
-            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12.5px] text-zinc-400 hover:bg-white/[0.06]"
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[12.5px] text-zinc-200 hover:bg-white/[0.08]"
           >
-            <span className="flex items-center gap-2.5">
-              <Globe size={14} className="text-zinc-500" />
-              Browser
-            </span>
-            <span className="text-[10px] text-zinc-600">v2</span>
+            <Globe size={14} className="text-zinc-300" />
+            Built-in Browser
           </button>
         </div>
       )}

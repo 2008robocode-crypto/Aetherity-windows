@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AgentStreamEvent,
   AppSettings,
+  AutomationTask,
+  BrowserCommandRequest,
   Conversation,
   DownloadProgress,
   EngineStatus,
@@ -10,6 +12,7 @@ import {
   ModelCatalogEntry,
   ProjectRef,
   RightPaneTab,
+  TerminalEntry,
   ThinkingMode,
 } from './types';
 import { TitleBar } from './components/TitleBar';
@@ -18,7 +21,10 @@ import { HomeCanvas } from './components/HomeCanvas';
 import { ChatView } from './components/ChatView';
 import { Composer } from './components/Composer';
 import { RightPane } from './components/RightPane';
+import { BrowserPaneHandle } from './components/BrowserPane';
 import { SettingsModal } from './components/SettingsModal';
+import { AutomationsModal } from './components/AutomationsModal';
+import { PluginsModal } from './components/PluginsModal';
 import { CommandSearch } from './components/CommandSearch';
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -28,13 +34,22 @@ const DEFAULT_SETTINGS: AppSettings = {
   remotePermissionMode: 'ask',
   sendKey: 'enter',
   queuedMessages: 'queue',
-  accentColor: 'blue',
+  accentColor: 'silver',
   enginePort: 18421,
+  customEnginePath: null,
   contextSize: 16384,
   gpuLayers: 99,
   flashAttn: true,
   kvCacheQuant: 'q8_0',
   extraServerFlags: '',
+  pluginsEnabled: {
+    workspace: true,
+    powershell: true,
+    ssh: true,
+    browser: true,
+  },
+  customPlugins: [],
+  automations: [],
   fastModelId: null,
   thinkingModelId: null,
   thinkingMode: 'fast',
@@ -43,10 +58,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   externalApiKey: '',
   externalFastModel: 'qwen3-coder:30b',
   externalThinkingModel: 'qwen3:30b',
+  sshHosts: [],
   openLinksIn: 'builtin',
   downloadLocation: '',
   allowedUrls: ['localhost', '127.0.0.1'],
   deniedUrls: [],
+  browserAllowAll: false,
 };
 
 export default function App() {
@@ -71,12 +88,17 @@ export default function App() {
   const [rightTab, setRightTab] = useState<RightPaneTab>('files');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState('general');
+  const [automationsOpen, setAutomationsOpen] = useState(false);
+  const [pluginsOpen, setPluginsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [statusText, setStatusText] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [terminalEntries, setTerminalEntries] = useState<TerminalEntry[]>([]);
+  const [requestedFile, setRequestedFile] = useState<string | null>(null);
+  const browserRef = useRef<BrowserPaneHandle>(null);
   const toastTimer = useRef<number | null>(null);
 
   const notify = useCallback((msg: string) => {
@@ -133,6 +155,30 @@ export default function App() {
 
     const offMax = window.aetherity.window.onMaximizedChange(setIsMaximized);
     const offEng = window.aetherity.engine.onStatus(setEngineStatus);
+    const offTerm = window.aetherity.terminal.onEntry((entry) => {
+      setTerminalEntries((prev) => [...prev.slice(-120), entry]);
+      setRightPaneOpen(true);
+    });
+    const offBrowser = window.aetherity.browser.onCommand(async (req: BrowserCommandRequest) => {
+      setRightPaneOpen(true);
+      setRightTab('browser');
+      // Wait briefly for <webview> ref if pane was previously closed
+      let tries = 0;
+      while (!browserRef.current && tries < 25) {
+        await new Promise((r) => setTimeout(r, 80));
+        tries++;
+      }
+      if (!browserRef.current) {
+        window.aetherity.browser.sendResult({
+          requestId: req.requestId,
+          ok: false,
+          error: 'Built-in browser failed to mount.',
+        });
+        return;
+      }
+      const res = await browserRef.current.executeCommand(req);
+      window.aetherity.browser.sendResult(res);
+    });
     const offDl = window.aetherity.downloads.onProgress((p) => {
       setDownloads((prev) => ({ ...prev, [p.id]: p }));
       if (p.status === 'done' && p.kind === 'model') {
@@ -212,6 +258,8 @@ export default function App() {
     return () => {
       offMax();
       offEng();
+      offTerm();
+      offBrowser();
       offDl();
       offAgent();
     };
@@ -232,6 +280,27 @@ export default function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+
+  // Scheduled Automations runner (checks every 60s while idle)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (isGenerating) return;
+      const list = settings.automations ?? [];
+      const now = Date.now();
+      const due = list.find(
+        (t) =>
+          t.enabled &&
+          t.lastRunAt !== null &&
+          now - t.lastRunAt >= t.intervalMinutes * 60_000
+      );
+      if (!due) return;
+      const updated = list.map((a) => (a.id === due.id ? { ...a, lastRunAt: now } : a));
+      updateSettings({ automations: updated });
+      notify(`Running automation: ${due.name}`);
+      handleSend(due.prompt, [], settings.thinkingMode);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  });
 
   const updateSettings = async (patch: Partial<AppSettings>) => {
     const next = { ...settings, ...patch };
@@ -369,12 +438,21 @@ export default function App() {
     setSettingsOpen(true);
   };
 
+  const orbTint =
+    settings.accentColor === 'blue'
+      ? 'bg-blue-400/[0.11]'
+      : settings.accentColor === 'violet'
+      ? 'bg-violet-400/[0.11]'
+      : settings.accentColor === 'emerald'
+      ? 'bg-emerald-400/[0.1]'
+      : 'bg-white/[0.085]';
+
   return (
     <div className="liquid-backdrop relative flex h-screen w-screen flex-col gap-2 overflow-hidden p-2 text-zinc-100">
-      {/* Ambient refractive monochrome light orbs behind the glass layers */}
-      <div className="pointer-events-none absolute -left-24 top-10 h-80 w-80 rounded-full bg-white/[0.085] blur-[90px] liquid-orb" />
+      {/* Ambient refractive light orbs behind the glass layers */}
+      <div className={`pointer-events-none absolute -left-24 top-10 h-80 w-80 rounded-full blur-[90px] liquid-orb ${orbTint}`} />
       <div className="pointer-events-none absolute right-[-60px] top-1/3 h-96 w-96 rounded-full bg-zinc-200/[0.07] blur-[110px]" />
-      <div className="pointer-events-none absolute bottom-[-80px] left-1/3 h-72 w-[34rem] rounded-full bg-white/[0.065] blur-[100px] liquid-orb" />
+      <div className={`pointer-events-none absolute bottom-[-80px] left-1/3 h-72 w-[34rem] rounded-full blur-[100px] liquid-orb ${orbTint}`} />
 
       <TitleBar
         sidebarOpen={sidebarOpen}
@@ -401,7 +479,8 @@ export default function App() {
             onSelectConversation={selectConversation}
             onDeleteConversation={handleDeleteConversation}
             onOpenSettings={openSettings}
-            onNotify={notify}
+            onOpenAutomations={() => setAutomationsOpen(true)}
+            onOpenPlugins={() => setPluginsOpen(true)}
           />
         )}
 
@@ -412,6 +491,7 @@ export default function App() {
               userName={settings.userName || 'Purav'}
               hasEngine={Boolean(engineStatus?.installed)}
               hasModel={installedModels.length > 0}
+              hasProject={Boolean(activeProjectPath)}
               externalEnabled={settings.externalEnabled}
               onPickProject={handlePickProject}
               onOpenModels={() => openSettings('models')}
@@ -440,11 +520,15 @@ export default function App() {
             onSelectProject={handleSelectProject}
             onUpdateSettings={updateSettings}
             onOpenModels={() => openSettings('models')}
+            onOpenPaneTab={(t) => {
+              setRightPaneOpen(true);
+              setRightTab(t);
+            }}
             onNotify={notify}
           />
         </main>
 
-        {/* Collapsible Right Workspace Pane (4A) */}
+        {/* Collapsible Right Workspace Pane (4A + Terminal + Agentic Browser) */}
         {rightPaneOpen && (
           <RightPane
             tab={rightTab}
@@ -455,6 +539,12 @@ export default function App() {
             onPickProject={handlePickProject}
             checkpoints={activeConversation?.checkpoints ?? []}
             onRevertCheckpoint={handleRevertCheckpoint}
+            terminalEntries={terminalEntries}
+            onRunCommand={async (cmd) => {
+              await window.aetherity.terminal.run(cmd, activeProjectPath);
+            }}
+            onClearTerminal={() => setTerminalEntries([])}
+            browserRef={browserRef}
             engineStatus={engineStatus}
             installedModels={installedModels}
             fastModelId={settings.fastModelId}
@@ -471,6 +561,8 @@ export default function App() {
               notify('Engine stopped.');
             }}
             onOpenModels={() => openSettings('models')}
+            requestedFile={requestedFile}
+            onClearRequestedFile={() => setRequestedFile(null)}
           />
         )}
       </div>
@@ -521,6 +613,54 @@ export default function App() {
             setSettings(await window.aetherity.settings.get());
             notify('Model removed.');
           }}
+          onStartModel={async (modelId) => {
+            try {
+              notify('Loading model on Vulkan...');
+              await window.aetherity.engine.start(modelId);
+              notify('Model loaded and ready!');
+            } catch (err) {
+              notify(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onStopEngine={async () => {
+            await window.aetherity.engine.stop();
+            notify('Engine stopped.');
+          }}
+          onBrowseEngineExe={async () => {
+            const status = await window.aetherity.engine.browseExe();
+            if (status) {
+              setEngineStatus(status);
+              setSettings(await window.aetherity.settings.get());
+              notify('Linked custom llama-server.exe');
+            }
+          }}
+        />
+      )}
+
+      {automationsOpen && (
+        <AutomationsModal
+          automations={settings.automations ?? []}
+          activeProjectPath={activeProjectPath}
+          onClose={() => setAutomationsOpen(false)}
+          onSave={(next) => updateSettings({ automations: next })}
+          onRunNow={async (task: AutomationTask) => {
+            setAutomationsOpen(false);
+            const updated = (settings.automations ?? []).map((a) =>
+              a.id === task.id ? { ...a, lastRunAt: Date.now() } : a
+            );
+            await updateSettings({ automations: updated });
+            if (task.projectPath) setDraftProjectPath(task.projectPath);
+            handleNewConversation();
+            setTimeout(() => handleSend(task.prompt, [], settings.thinkingMode), 120);
+          }}
+        />
+      )}
+
+      {pluginsOpen && (
+        <PluginsModal
+          settings={settings}
+          onClose={() => setPluginsOpen(false)}
+          onUpdateSettings={updateSettings}
         />
       )}
 
@@ -534,7 +674,7 @@ export default function App() {
           onPickPromptFile={(file) => {
             setRightPaneOpen(true);
             setRightTab('files');
-            notify(`Selected ${file}`);
+            setRequestedFile(file);
           }}
         />
       )}

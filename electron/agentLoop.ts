@@ -2,10 +2,13 @@ import crypto from 'crypto';
 import {
   AgentStreamEvent,
   AppSettings,
+  BrowserCommandRequest,
+  BrowserCommandResult,
   ChatMessage,
   Conversation,
   FileDiffCheckpoint,
   InstalledModel,
+  TerminalEntry,
   ThinkingMode,
   ToolCallRecord,
 } from './types';
@@ -23,113 +26,224 @@ import {
   readWorkspaceFile,
   searchWorkspaceText,
 } from './workspaceAgent';
+import { checkUrlAllowed, runLocalCommand, runSshCommand } from './shellRunner';
 
-const MUTATING_TOOLS = new Set(['write_file', 'edit_file', 'create_folder', 'delete_file']);
+const FILE_MUTATING_TOOLS = new Set(['write_file', 'edit_file', 'create_folder', 'delete_file']);
 
-const WORKSPACE_TOOLS = [
-  {
+function buildTools(
+  hasProject: boolean,
+  hasSshHosts: boolean,
+  plugins: AppSettings['pluginsEnabled']
+) {
+  const tools: Array<Record<string, unknown>> = [];
+
+  if (hasProject && plugins.workspace) {
+    tools.push(
+      {
+        type: 'function',
+        function: {
+          name: 'list_files',
+          description: 'List files and folders inside the active workspace directory.',
+          parameters: {
+            type: 'object',
+            properties: {
+              subDir: { type: 'string', description: 'Optional relative subdirectory (default ".")' },
+            },
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'read_file',
+          description: 'Read a file from the active workspace with line numbers.',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Relative path inside the workspace' },
+              startLine: { type: 'number', description: 'Optional 1-based start line' },
+              endLine: { type: 'number', description: 'Optional 1-based end line' },
+            },
+            required: ['path'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'search_text',
+          description: 'Search for a text string across all non-binary files in the workspace.',
+          parameters: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: 'Case-insensitive text to search for' },
+            },
+            required: ['query'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'create_folder',
+          description: 'Create a directory (and any parent directories) inside the workspace.',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Relative folder path to create' },
+            },
+            required: ['path'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'write_file',
+          description: 'Create a new file or replace an entire file inside the workspace.',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Relative file path' },
+              content: { type: 'string', description: 'Full file contents to write' },
+            },
+            required: ['path', 'content'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'edit_file',
+          description: 'Make a surgical exact-match replacement inside an existing file.',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Relative file path' },
+              target: { type: 'string', description: 'Exact existing text to replace (including whitespace)' },
+              replacement: { type: 'string', description: 'New replacement text' },
+            },
+            required: ['path', 'target', 'replacement'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'delete_file',
+          description: 'Delete a single file inside the workspace (backed up for Undo).',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Relative file path to delete' },
+            },
+            required: ['path'],
+          },
+        },
+      }
+    );
+  }
+
+  // Local PowerShell command execution
+  if (plugins.powershell) tools.push({
     type: 'function',
     function: {
-      name: 'list_files',
-      description: 'List files and folders inside the active workspace directory.',
+      name: 'run_command',
+      description: 'Execute a Windows PowerShell command on this computer (in the active workspace if selected).',
       parameters: {
         type: 'object',
         properties: {
-          subDir: { type: 'string', description: 'Optional relative subdirectory (default ".")' },
+          command: { type: 'string', description: 'PowerShell command to execute' },
+        },
+        required: ['command'],
+      },
+    },
+  });
+
+  // Remote SSH execution
+  if (hasSshHosts && plugins.ssh) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'ssh_exec',
+        description: 'Execute a shell command on a saved remote SSH host configured in Settings → Environment.',
+        parameters: {
+          type: 'object',
+          properties: {
+            host: { type: 'string', description: 'Saved SSH host label or hostname' },
+            command: { type: 'string', description: 'Remote shell command to run' },
+          },
+          required: ['host', 'command'],
+        },
+      },
+    });
+  }
+
+  // Built-in Chromium Agentic Browser tools
+  if (plugins.browser) tools.push(
+    {
+      type: 'function',
+      function: {
+        name: 'browser_open',
+        description: 'Open a URL in Aetherity’s built-in Chromium browser panel (subject to URL rules).',
+        parameters: {
+          type: 'object',
+          properties: {
+            url: { type: 'string', description: 'Full http:// or https:// URL to open' },
+          },
+          required: ['url'],
         },
       },
     },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'read_file',
-      description: 'Read a file from the active workspace with line numbers.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative path inside the workspace' },
-          startLine: { type: 'number', description: 'Optional 1-based start line' },
-          endLine: { type: 'number', description: 'Optional 1-based end line' },
-        },
-        required: ['path'],
+    {
+      type: 'function',
+      function: {
+        name: 'browser_read',
+        description: 'Read the current page title, URL, visible text, and interactive elements from the built-in browser.',
+        parameters: { type: 'object', properties: {} },
       },
     },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'search_text',
-      description: 'Search for a text string across all non-binary files in the workspace.',
-      parameters: {
-        type: 'object',
-        properties: {
-          query: { type: 'string', description: 'Case-insensitive text to search for' },
+    {
+      type: 'function',
+      function: {
+        name: 'browser_click',
+        description: 'Click an element in the built-in browser using a CSS selector.',
+        parameters: {
+          type: 'object',
+          properties: {
+            selector: { type: 'string', description: 'CSS selector of the link or button to click' },
+          },
+          required: ['selector'],
         },
-        required: ['query'],
       },
     },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'create_folder',
-      description: 'Create a directory (and any parent directories) inside the workspace.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative folder path to create' },
+    {
+      type: 'function',
+      function: {
+        name: 'browser_type',
+        description: 'Type text into an input or textarea in the built-in browser.',
+        parameters: {
+          type: 'object',
+          properties: {
+            selector: { type: 'string', description: 'CSS selector of the input element' },
+            text: { type: 'string', description: 'Text to enter' },
+          },
+          required: ['selector', 'text'],
         },
-        required: ['path'],
       },
     },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'write_file',
-      description: 'Create a new file or replace an entire file inside the workspace.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative file path' },
-          content: { type: 'string', description: 'Full file contents to write' },
-        },
-        required: ['path', 'content'],
+    {
+      type: 'function',
+      function: {
+        name: 'browser_screenshot',
+        description: 'Capture a screenshot of the currently visible page in the built-in browser.',
+        parameters: { type: 'object', properties: {} },
       },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'edit_file',
-      description: 'Make a surgical exact-match replacement inside an existing file.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative file path' },
-          target: { type: 'string', description: 'Exact existing text to replace (including whitespace)' },
-          replacement: { type: 'string', description: 'New replacement text' },
-        },
-        required: ['path', 'target', 'replacement'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'delete_file',
-      description: 'Delete a single file inside the workspace (backed up for Undo).',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative file path to delete' },
-        },
-        required: ['path'],
-      },
-    },
-  },
-];
+    }
+  );
+
+  return tools;
+}
 
 interface ApiMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -155,7 +269,6 @@ class ThinkTagSplitter {
       if (!this.inThink) {
         const start = this.buffer.indexOf('<think>');
         if (start === -1) {
-          // Keep tail if it might be a partial "<think>" tag
           const partial = this.partialSuffix(this.buffer, '<think>');
           content += this.buffer.slice(0, this.buffer.length - partial);
           this.buffer = this.buffer.slice(this.buffer.length - partial);
@@ -182,7 +295,9 @@ class ThinkTagSplitter {
   }
 
   flush(): { content: string; thinking: string } {
-    const out = this.inThink ? { content: '', thinking: this.buffer } : { content: this.buffer, thinking: '' };
+    const out = this.inThink
+      ? { content: '', thinking: this.buffer }
+      : { content: this.buffer, thinking: '' };
     this.buffer = '';
     return out;
   }
@@ -195,13 +310,19 @@ class ThinkTagSplitter {
   }
 }
 
+export interface AgentHooks {
+  onTerminalEntry: (entry: TerminalEntry) => void;
+  execBrowserCommand: (req: BrowserCommandRequest) => Promise<BrowserCommandResult>;
+}
+
 export class AgentLoopManager {
   private activeAbort: AbortController | null = null;
   private pendingApprovals = new Map<string, (approved: boolean) => void>();
 
   constructor(
     private store: PersistenceStore,
-    private engine: EngineManager
+    private engine: EngineManager,
+    private hooks: AgentHooks
   ) {}
 
   stop(): void {
@@ -228,10 +349,24 @@ export class AgentLoopManager {
     const modeNote =
       mode === 'fast'
         ? 'Mode: FAST. Be crisp, direct, and concise. Avoid rambling explanations—act with tools and summarize briefly.'
-        : 'Mode: THINKING. Reason carefully before complex multi-file edits, verify edge cases, then execute clean changes.';
+        : 'Mode: THINKING. Reason carefully before complex multi-file edits or shell actions, then execute clean changes.';
+
+    const sshList =
+      settings.sshHosts.length > 0
+        ? `\nSaved SSH hosts (usable with ssh_exec): ${settings.sshHosts.map((h) => `${h.label} (${h.username ? `${h.username}@` : ''}${h.host}:${h.port})`).join(', ')}`
+        : '';
+
+    const browserNote = `\nBuilt-in Agentic Browser tools available: browser_open, browser_read, browser_click, browser_type, browser_screenshot.`;
 
     if (!projectPath) {
-      return `You are Aetherity, a fast, precise local AI engineering assistant running natively on ${settings.userName}'s Windows PC.\n${modeNote}\nNo project folder is selected yet. Answer clearly, and let the user know they can pick a project folder in the composer so you can read and edit files directly.`;
+      return [
+        `You are Aetherity, a fast, precise local AI engineering agent running natively on ${settings.userName}'s Windows PC.`,
+        modeNote,
+        `No project folder is selected yet, so workspace file tools are disabled until the user selects a folder.`,
+        `You can still use run_command (PowerShell), ssh_exec (if SSH hosts are saved), and the built-in Browser tools.`,
+        sshList,
+        browserNote,
+      ].join('\n');
     }
 
     const filePreview = flattenWorkspaceFiles(projectPath, 120);
@@ -239,11 +374,13 @@ export class AgentLoopManager {
       `You are Aetherity, a fast, precise local agentic coding assistant running natively on ${settings.userName}'s Windows PC.`,
       modeNote,
       `Active Workspace: ${projectPath}`,
-      `You have direct tools to inspect, search, create, edit, and delete files inside this workspace ONLY.`,
+      `You have tools for workspace files, local PowerShell (run_command), saved SSH hosts (ssh_exec), and the built-in Chromium browser.`,
       `Rules:`,
-      `- Read files before editing them. Prefer surgical edit_file replacements over rewriting huge files.`,
-      `- Never fabricate file contents or claim edits succeeded unless a tool call returned success.`,
-      `- Keep your final summary short and scannable (files changed + next step).`,
+      `- Read files before editing them. Prefer surgical edit_file replacements over rewriting entire files.`,
+      `- Never fabricate file contents, command outputs, or webpage contents—always use tools.`,
+      `- Keep your final summary concise and scannable.`,
+      sshList,
+      browserNote,
       filePreview.length > 0 ? `\nWorkspace map (truncated):\n${filePreview.join('\n')}` : '',
     ].join('\n');
   }
@@ -347,7 +484,7 @@ export class AgentLoopManager {
     };
     conv.messages.push(userMsg);
     if (conv.messages.length === 1) {
-      conv.title = userText.trim().slice(0, 48) || 'New Conversation';
+      conv.title = userText.trim().slice(0, 48) || 'New Thread';
     }
     conv.updatedAt = Date.now();
     this.store.upsertConversation(conv);
@@ -398,7 +535,6 @@ export class AgentLoopManager {
         );
       }
 
-      // Build OpenAI messages history
       const apiMessages: ApiMessage[] = [
         { role: 'system', content: this.buildSystemPrompt(settings, projectPath, mode) },
       ];
@@ -416,7 +552,12 @@ export class AgentLoopManager {
         last.content = `${last.content}\n\n---\nAttached context:\n${mentionContext.join('\n\n')}`;
       }
 
-      const maxSteps = projectPath ? 14 : 1;
+      const tools = buildTools(
+        Boolean(projectPath),
+        settings.sshHosts.length > 0,
+        settings.pluginsEnabled ?? { workspace: true, powershell: true, ssh: true, browser: true }
+      );
+      const maxSteps = 16;
 
       for (let step = 0; step < maxSteps; step++) {
         if (abort.signal.aborted) break;
@@ -425,7 +566,12 @@ export class AgentLoopManager {
           conversationId,
           messageId: assistantMsg.id,
           type: 'status',
-          statusText: step === 0 ? (mode === 'thinking' ? 'Thinking...' : 'Generating...') : 'Working on next step...',
+          statusText:
+            step === 0
+              ? mode === 'thinking'
+                ? 'Thinking...'
+                : 'Generating...'
+              : 'Working on next step...',
         });
 
         const payload: Record<string, unknown> = {
@@ -434,12 +580,10 @@ export class AgentLoopManager {
           stream: true,
           temperature: mode === 'thinking' ? 0.6 : 0.2,
           top_p: mode === 'thinking' ? 0.95 : 0.85,
+          tools,
+          tool_choice: 'auto',
         };
 
-        if (projectPath) {
-          payload.tools = WORKSPACE_TOOLS;
-          payload.tool_choice = 'auto';
-        }
         if (target.supportsThinking) {
           payload.chat_template_kwargs = { enable_thinking: mode === 'thinking' };
         }
@@ -464,11 +608,7 @@ export class AgentLoopManager {
         let sseBuffer = '';
         const splitter = new ThinkTagSplitter();
         let turnContent = '';
-        const assembledCalls: Array<{
-          id: string;
-          name: string;
-          arguments: string;
-        }> = [];
+        const assembledCalls: Array<{ id: string; name: string; arguments: string }> = [];
 
         while (true) {
           const { done, value } = await reader.read();
@@ -569,9 +709,7 @@ export class AgentLoopManager {
         }
 
         const validCalls = assembledCalls.filter((c) => c && c.name);
-        if (validCalls.length === 0 || !projectPath) {
-          break;
-        }
+        if (validCalls.length === 0) break;
 
         apiMessages.push({
           role: 'assistant',
@@ -583,7 +721,6 @@ export class AgentLoopManager {
           })),
         });
 
-        // Execute tool calls sequentially for deterministic edits & approval cards
         for (const call of validCalls) {
           if (abort.signal.aborted) break;
 
@@ -609,8 +746,16 @@ export class AgentLoopManager {
             toolCall: { ...record },
           });
 
-          const isMutating = MUTATING_TOOLS.has(call.name);
-          if (isMutating && settings.permissionMode === 'ask') {
+          // Approval gate for file mutations, local commands, and remote SSH
+          const latestSettings = this.store.getSettings();
+          const needsFileApproval =
+            FILE_MUTATING_TOOLS.has(call.name) && latestSettings.permissionMode === 'ask';
+          const needsCmdApproval =
+            call.name === 'run_command' && latestSettings.permissionMode === 'ask';
+          const needsSshApproval =
+            call.name === 'ssh_exec' && latestSettings.remotePermissionMode === 'ask';
+
+          if (needsFileApproval && projectPath) {
             try {
               const preview = buildToolPreview(projectPath, call.name, parsedArgs);
               record.previewDiff = preview.diffText;
@@ -627,7 +772,17 @@ export class AgentLoopManager {
               });
               continue;
             }
+          } else if (needsCmdApproval) {
+            record.previewAction = 'command';
+            record.previewCommand = String(parsedArgs.command ?? '');
+            record.previewTarget = projectPath || 'This computer';
+          } else if (needsSshApproval) {
+            record.previewAction = 'ssh';
+            record.previewCommand = String(parsedArgs.command ?? '');
+            record.previewTarget = String(parsedArgs.host ?? 'remote');
+          }
 
+          if (needsFileApproval || needsCmdApproval || needsSshApproval) {
             record.status = 'pending';
             emit({
               conversationId,
@@ -647,16 +802,18 @@ export class AgentLoopManager {
               apiMessages.push({
                 role: 'tool',
                 tool_call_id: call.id,
-                content: JSON.stringify({ rejected: true, reason: 'User declined this file change.' }),
+                content: JSON.stringify({ rejected: true, reason: 'User declined this action.' }),
               });
               continue;
             }
+
             record.status = 'running';
             emit({ conversationId, messageId: assistantMsg.id, type: 'tool_update', toolCall: { ...record } });
           }
 
           try {
-            const { toolOutput, checkpoint } = executeTool(
+            const outcome = await this.executeAnyTool(
+              latestSettings,
               projectPath,
               call.name,
               parsedArgs,
@@ -664,22 +821,25 @@ export class AgentLoopManager {
               call.id
             );
             record.status = 'done';
-            record.result = toolOutput;
-            if (checkpoint) {
-              record.checkpointId = checkpoint.id;
-              conv.checkpoints.push(checkpoint);
+            record.result = outcome.toolOutput;
+            if (outcome.screenshotDataUrl) {
+              record.screenshotDataUrl = outcome.screenshotDataUrl;
+            }
+            if (outcome.checkpoint) {
+              record.checkpointId = outcome.checkpoint.id;
+              conv.checkpoints.push(outcome.checkpoint);
               emit({
                 conversationId,
                 messageId: assistantMsg.id,
                 type: 'checkpoint',
-                checkpoint,
+                checkpoint: outcome.checkpoint,
               });
             }
             emit({ conversationId, messageId: assistantMsg.id, type: 'tool_update', toolCall: { ...record } });
             apiMessages.push({
               role: 'tool',
               tool_call_id: call.id,
-              content: toolOutput,
+              content: outcome.toolOutput,
             });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -727,6 +887,133 @@ export class AgentLoopManager {
 
     return conv;
   }
+
+  private async executeAnyTool(
+    settings: AppSettings,
+    projectPath: string | null,
+    name: string,
+    args: Record<string, unknown>,
+    conversationId: string,
+    toolCallId: string
+  ): Promise<{ toolOutput: string; checkpoint?: FileDiffCheckpoint; screenshotDataUrl?: string }> {
+    // 1. Local PowerShell
+    if (name === 'run_command') {
+      const command = String(args.command ?? '').trim();
+      if (!command) throw new Error('Empty command.');
+      const res = await runLocalCommand(command, projectPath);
+      this.hooks.onTerminalEntry({
+        id: crypto.randomUUID(),
+        source: 'agent',
+        target: projectPath || 'PowerShell',
+        command,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exitCode: res.exitCode,
+        durationMs: res.durationMs,
+        timestamp: Date.now(),
+      });
+      return { toolOutput: JSON.stringify(res) };
+    }
+
+    // 2. Remote SSH
+    if (name === 'ssh_exec') {
+      const hostKey = String(args.host ?? '').trim();
+      const command = String(args.command ?? '').trim();
+      const matched = settings.sshHosts.find(
+        (h) =>
+          h.label.toLowerCase() === hostKey.toLowerCase() ||
+          h.host.toLowerCase() === hostKey.toLowerCase() ||
+          h.id === hostKey
+      );
+      if (!matched) {
+        throw new Error(
+          `SSH host "${hostKey}" not found. Add it in Settings → Environment first.`
+        );
+      }
+      const res = await runSshCommand(matched, command);
+      this.hooks.onTerminalEntry({
+        id: crypto.randomUUID(),
+        source: 'ssh',
+        target: matched.label,
+        command,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exitCode: res.exitCode,
+        durationMs: res.durationMs,
+        timestamp: Date.now(),
+      });
+      return { toolOutput: JSON.stringify({ host: matched.label, ...res }) };
+    }
+
+    // 3. Built-in Agentic Browser
+    if (name.startsWith('browser_')) {
+      const requestId = crypto.randomUUID();
+      if (name === 'browser_open') {
+        const rawUrl = String(args.url ?? '').trim();
+        const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+        const check = checkUrlAllowed(
+          url,
+          settings.allowedUrls,
+          settings.deniedUrls,
+          settings.browserAllowAll
+        );
+        if (!check.ok) throw new Error(check.reason || 'URL blocked by Browser rules.');
+
+        const res = await this.hooks.execBrowserCommand({ requestId, action: 'open', url });
+        if (!res.ok) throw new Error(res.error || 'Browser failed to open URL.');
+        return { toolOutput: JSON.stringify(res.data ?? { ok: true, url }) };
+      }
+
+      if (name === 'browser_read') {
+        const res = await this.hooks.execBrowserCommand({ requestId, action: 'read' });
+        if (!res.ok) throw new Error(res.error || 'Browser failed to read page.');
+        return { toolOutput: JSON.stringify(res.data ?? {}) };
+      }
+
+      if (name === 'browser_click') {
+        const res = await this.hooks.execBrowserCommand({
+          requestId,
+          action: 'click',
+          selector: String(args.selector ?? ''),
+        });
+        if (!res.ok) throw new Error(res.error || 'Browser click failed.');
+        return { toolOutput: JSON.stringify(res.data ?? { ok: true }) };
+      }
+
+      if (name === 'browser_type') {
+        const res = await this.hooks.execBrowserCommand({
+          requestId,
+          action: 'type',
+          selector: String(args.selector ?? ''),
+          text: String(args.text ?? ''),
+        });
+        if (!res.ok) throw new Error(res.error || 'Browser type failed.');
+        return { toolOutput: JSON.stringify(res.data ?? { ok: true }) };
+      }
+
+      if (name === 'browser_screenshot') {
+        const res = await this.hooks.execBrowserCommand({ requestId, action: 'screenshot' });
+        if (!res.ok) throw new Error(res.error || 'Browser screenshot failed.');
+        const data = res.data as { dataUrl?: string; url?: string; title?: string } | undefined;
+        return {
+          toolOutput: JSON.stringify({
+            ok: true,
+            url: data?.url,
+            title: data?.title,
+            note: 'Screenshot captured and attached in chat.',
+          }),
+          screenshotDataUrl: data?.dataUrl,
+        };
+      }
+    }
+
+    // 4. Workspace file tools
+    if (!projectPath) {
+      throw new Error('No workspace folder is open. Select a project folder first.');
+    }
+
+    return executeFileTool(projectPath, name, args, conversationId, toolCallId);
+  }
 }
 
 function summarizeTool(name: string, args: Record<string, unknown>): string {
@@ -746,6 +1033,20 @@ function summarizeTool(name: string, args: Record<string, unknown>): string {
       return `Edit ${p}`;
     case 'delete_file':
       return `Delete ${p}`;
+    case 'run_command':
+      return `Run: ${String(args.command ?? '').slice(0, 64)}`;
+    case 'ssh_exec':
+      return `SSH [${String(args.host ?? '')}]: ${String(args.command ?? '').slice(0, 52)}`;
+    case 'browser_open':
+      return `Open ${String(args.url ?? '')}`;
+    case 'browser_read':
+      return 'Read browser page';
+    case 'browser_click':
+      return `Click ${String(args.selector ?? '')}`;
+    case 'browser_type':
+      return `Type into ${String(args.selector ?? '')}`;
+    case 'browser_screenshot':
+      return 'Capture browser screenshot';
     default:
       return name;
   }
@@ -774,7 +1075,7 @@ function buildToolPreview(
   return { path: p, action: 'edit', diffText: '' };
 }
 
-function executeTool(
+function executeFileTool(
   projectPath: string,
   name: string,
   args: Record<string, unknown>,

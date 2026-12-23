@@ -10,6 +10,7 @@ interface HomeCanvasProps {
   onPickProject: () => void;
   onOpenModels: () => void;
   onQuickPrompt: (prompt: string) => void;
+  hasProject: boolean;
 }
 
 export const HomeCanvas: React.FC<HomeCanvasProps> = ({
@@ -20,6 +21,7 @@ export const HomeCanvas: React.FC<HomeCanvasProps> = ({
   onPickProject,
   onOpenModels,
   onQuickPrompt,
+  hasProject,
 }) => {
   const ready = externalEnabled || (hasEngine && hasModel);
 
@@ -90,7 +92,10 @@ export const HomeCanvas: React.FC<HomeCanvasProps> = ({
         </button>
 
         <button
-          onClick={() => onQuickPrompt('Review this workspace and summarize its structure and key files.')}
+          onClick={() => {
+            if (!hasProject) onPickProject();
+            else onQuickPrompt('Review this workspace and summarize its structure and key files.');
+          }}
           className="glass-card group flex flex-col justify-between rounded-2xl p-4 text-left"
         >
           <div className="flex w-full items-center justify-between">

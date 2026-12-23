@@ -9,7 +9,8 @@ interface SidebarProps {
   onSelectConversation: (id: string) => void;
   onDeleteConversation: (id: string) => void;
   onOpenSettings: (tab?: string) => void;
-  onNotify: (msg: string) => void;
+  onOpenAutomations: () => void;
+  onOpenPlugins: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -19,7 +20,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectConversation,
   onDeleteConversation,
   onOpenSettings,
-  onNotify,
+  onOpenAutomations,
+  onOpenPlugins,
 }) => {
   return (
     <aside className="glass-panel flex w-[236px] shrink-0 flex-col rounded-2xl px-2.5 pb-2.5 pt-2.5">
@@ -33,25 +35,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       <div className="mb-3 space-y-0.5">
         <button
-          onClick={() => onNotify('Automations are planned for Aetherity v2.')}
-          className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[12.5px] text-zinc-300 transition hover:bg-white/[0.05] hover:text-white"
+          onClick={onOpenAutomations}
+          className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[12.5px] text-zinc-300 transition hover:bg-white/[0.05] hover:text-white"
         >
-          <span className="flex items-center gap-2">
-            <Clock size={14} className="text-zinc-400" />
-            Automations
-          </span>
-          <span className="rounded bg-white/[0.06] px-1.5 py-[1px] text-[9.5px] text-zinc-500">v2</span>
+          <Clock size={14} className="text-zinc-400" />
+          Automations
         </button>
 
         <button
-          onClick={() => onNotify('Plugins & MCP support are planned for Aetherity v2.')}
-          className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[12.5px] text-zinc-300 transition hover:bg-white/[0.05] hover:text-white"
+          onClick={onOpenPlugins}
+          className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[12.5px] text-zinc-300 transition hover:bg-white/[0.05] hover:text-white"
         >
-          <span className="flex items-center gap-2">
-            <LayoutGrid size={14} className="text-zinc-400" />
-            Plugins
-          </span>
-          <span className="rounded bg-white/[0.06] px-1.5 py-[1px] text-[9.5px] text-zinc-500">v2</span>
+          <LayoutGrid size={14} className="text-zinc-400" />
+          Plugins
         </button>
       </div>
 

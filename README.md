@@ -9,14 +9,15 @@ No Ollama. No LM Studio. No cloud lock-in. Just a fast, minimal dark desktop app
 
 Most local AI tools on Windows force you into either a cramped chat window where you can only attach files, or a raw terminal loop. **Aetherity** gives you a native, Antigravity-inspired windowed desktop experience where local models can actually inspect, search, create, edit, diff, and revert code inside your real project folders.
 
-## Features (v1)
+## Features (v1.0.0 Stable)
 
 - **Standalone Local Engine** — Automatically downloads and manages `llama.cpp` (`llama-server.exe` with Vulkan acceleration) right inside Aetherity. Works smoothly on AMD, NVIDIA, and Intel GPUs without extra SDKs or background tray apps.
 - **Built-in GGUF Model Manager** — Curated Hugging Face downloads with live progress, custom local `.gguf` import, context window control, and optional custom OpenAI-compatible API endpoints.
 - **Fast & Thinking Dual Modes** — Switch directly in the composer between **Fast** (crisp, direct tool-calling edits with zero fluff, e.g. `Qwen3-Coder-30B-A3B-Instruct`) and **Thinking** (reasoning mode with collapsible `<think>` drawers, e.g. `Qwen3-30B-A3B` / `Qwen3-14B`).
 - **Workspace & File Agent** — Open any local project folder, use `@file` / `@folder` mentions, run multi-step reads/searches/edits/folder creation, inspect unified diffs inline, and revert any change with one-click **Undo**.
-- **Permissioned Safety (`Turbo` / `Ask`)** — Run autonomously inside your workspace in `Turbo` mode, or review approve/reject diff cards before any write/edit/delete in `Ask` mode.
-- **Matte Obsidian Windowed UI** — Frameless native dark window, slim sidebar, floating composer, collapsible right pane (`Files`, `Changes`, `Engine`), and a clean Settings modal.
+- **Permissioned PowerShell & SSH Hosts** — Run local Windows PowerShell commands (`run_command`) and remote commands on saved SSH hosts (`ssh_exec`, native OpenSSH + `~/.ssh/config` import + `.pem` key picker) with separate local and remote **Ask / Turbo** approval cards.
+- **Built-in Chromium Agentic Browser** — Live embedded Chromium **Web** tab (zero separate browser install!) with `browser_open`, `browser_read`, `browser_click`, `browser_type`, and `browser_screenshot` tools gated by editable **Allowed / Denied URL rules**.
+- **Liquid Glass Monochrome UI** — Frameless native dark glass window, slim sidebar, floating composer, 5-tab right pane (`Files`, `Diff`, `Term`, `Web`, `Engine`), and a frosted Settings modal.
 
 ## Recommended Local Models
 
@@ -26,13 +27,11 @@ Most local AI tools on Windows force you into either a cramped chat window where
 | Thinking / hybrid | `Qwen3-30B-A3B` | `IQ4_XS` / `Q4_K_M` | Supports `enable_thinking` toggle for `<think>` reasoning |
 | Compact companion (16 GB) | `Qwen2.5-Coder-14B-Instruct` / `Qwen3-14B` | `Q4_K_M` (~9 GB) | Fast daily driver for tighter VRAM budgets |
 
-## Roadmap (v2+)
+## Roadmap (v0.3+)
 
-- [ ] Permissioned local PowerShell terminal & saved SSH hosts (with approval cards)
-- [ ] Built-in Chromium Agentic Browser with allowed/denied URL rules
 - [ ] Local voice dictation (Whisper)
 - [ ] Scheduled automations & MCP / plugin support
-- [ ] Packaged Windows `.exe` installer (GitHub Releases)
+- [ ] Auto-updater & signed GitHub Releases
 
 ## Development
 

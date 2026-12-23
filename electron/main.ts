@@ -2,7 +2,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { PersistenceStore } from './persistence';
-import { ModelStore } from './modelStore';
+import { getModelsDir, ModelStore } from './modelStore';
 import { EngineManager } from './engineManager';
 import { AgentLoopManager } from './agentLoop';
 import {
@@ -11,13 +11,23 @@ import {
   readRawWorkspaceFile,
   revertCheckpoint,
 } from './workspaceAgent';
-import { AppSettings, Conversation, ThinkingMode } from './types';
+import { importSshConfigHosts, runLocalCommand, runSshCommand } from './shellRunner';
+import {
+  AppSettings,
+  BrowserCommandRequest,
+  BrowserCommandResult,
+  Conversation,
+  SshHost,
+  TerminalEntry,
+  ThinkingMode,
+} from './types';
 
 let mainWindow: BrowserWindow | null = null;
+const pendingBrowser = new Map<string, (res: BrowserCommandResult) => void>();
+
 const store = new PersistenceStore();
 const modelStore = new ModelStore(store);
 const engine = new EngineManager();
-const agent = new AgentLoopManager(store, engine);
 
 function send(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -25,21 +35,43 @@ function send(channel: string, payload: unknown): void {
   }
 }
 
+const agent = new AgentLoopManager(store, engine, {
+  onTerminalEntry: (entry: TerminalEntry) => send('terminal:entry', entry),
+  execBrowserCommand: (req: BrowserCommandRequest) =>
+    new Promise<BrowserCommandResult>((resolve) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        resolve({ requestId: req.requestId, ok: false, error: 'Window unavailable' });
+        return;
+      }
+      const timer = setTimeout(() => {
+        pendingBrowser.delete(req.requestId);
+        resolve({ requestId: req.requestId, ok: false, error: 'Browser command timed out.' });
+      }, 25_000);
+
+      pendingBrowser.set(req.requestId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      send('browser:command', req);
+    }),
+});
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
-    width: 1380,
-    height: 860,
-    minWidth: 960,
+    width: 1420,
+    height: 880,
+    minWidth: 980,
     minHeight: 620,
     frame: false,
     titleBarStyle: 'hidden',
-    backgroundColor: '#07080a',
+    backgroundColor: '#050608',
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      webviewTag: true,
     },
   });
 
@@ -84,14 +116,17 @@ function registerIpc(): void {
 
   // Settings
   ipcMain.handle('settings:get', () => store.getSettings());
-  ipcMain.handle('settings:save', (_e, next: AppSettings) => store.saveSettings(next));
+  ipcMain.handle('settings:save', (_e, next: AppSettings) => {
+    engine.setCustomExecutablePath(next.customEnginePath ?? null);
+    return store.saveSettings(next);
+  });
 
   // Conversations
   ipcMain.handle('conversations:list', () => store.getConversations());
   ipcMain.handle('conversations:create', (_e, projectPath: string | null) => {
     const conv: Conversation = {
       id: crypto.randomUUID(),
-      title: 'New Conversation',
+      title: 'New Thread',
       projectPath,
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -147,6 +182,50 @@ function registerIpc(): void {
     return conv;
   });
 
+  // Shell & SSH
+  ipcMain.handle('terminal:run', async (_e, command: string, cwd: string | null) => {
+    const res = await runLocalCommand(command, cwd);
+    const entry: TerminalEntry = {
+      id: crypto.randomUUID(),
+      source: 'user',
+      target: cwd || 'PowerShell',
+      command,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      exitCode: res.exitCode,
+      durationMs: res.durationMs,
+      timestamp: Date.now(),
+    };
+    send('terminal:entry', entry);
+    return entry;
+  });
+  ipcMain.handle('ssh:importConfig', () => importSshConfigHosts());
+  ipcMain.handle('ssh:test', async (_e, host: SshHost) => {
+    const res = await runSshCommand(host, 'echo AETHERITY_SSH_OK && uname -a', 15_000);
+    return res;
+  });
+  ipcMain.handle('dialog:pickKeyFile', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select SSH Private Key',
+      properties: ['openFile'],
+      filters: [
+        { name: 'SSH Keys', extensions: ['pem', 'key', 'ppk', 'pub'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    return res.canceled ? null : res.filePaths[0] ?? null;
+  });
+
+  // Browser subagent RPC result from renderer <webview>
+  ipcMain.handle('browser:result', (_e, res: BrowserCommandResult) => {
+    const resolver = pendingBrowser.get(res.requestId);
+    if (resolver) {
+      pendingBrowser.delete(res.requestId);
+      resolver(res);
+    }
+  });
+
   // Models
   ipcMain.handle('models:catalog', () => modelStore.getCatalog());
   ipcMain.handle('models:installed', () => modelStore.getInstalled());
@@ -167,6 +246,7 @@ function registerIpc(): void {
   ipcMain.handle('models:remove', (_e, modelId: string, deleteFile: boolean) =>
     modelStore.removeModel(modelId, deleteFile)
   );
+  ipcMain.handle('models:openFolder', () => shell.openPath(getModelsDir()));
 
   // Engine
   ipcMain.handle('engine:status', () => engine.getStatus());
@@ -174,6 +254,37 @@ function registerIpc(): void {
     engine.installVulkanEngine((progress) => send('download:progress', progress))
   );
   ipcMain.handle('engine:cancelInstall', () => engine.cancelInstall());
+  ipcMain.handle('engine:openFolder', () => shell.openPath(engine.getEngineFolder()));
+  ipcMain.handle('engine:browseExe', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select llama-server.exe',
+      properties: ['openFile'],
+      filters: [{ name: 'Executable', extensions: ['exe'] }],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const chosen = res.filePaths[0];
+    const next = store.getSettings();
+    next.customEnginePath = chosen;
+    store.saveSettings(next);
+    engine.setCustomExecutablePath(chosen);
+    return engine.getStatus();
+  });
+  ipcMain.handle('external:test', async (_e, baseUrl: string, apiKey: string) => {
+    const clean = baseUrl.trim().replace(/\/+$/, '');
+    if (!clean) return { ok: false, error: 'Base URL is required.' };
+    try {
+      const headers: Record<string, string> = {};
+      if (apiKey.trim()) headers.Authorization = `Bearer ${apiKey.trim()}`;
+      const res = await fetch(`${clean}/models`, { headers });
+      if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+      const json = (await res.json()) as { data?: Array<{ id?: string }> };
+      const models = (json.data ?? []).map((m) => m.id || '').filter(Boolean);
+      return { ok: true, count: models.length, sample: models.slice(0, 6) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
   ipcMain.handle('engine:start', async (_e, modelId: string) => {
     const settings = store.getSettings();
     const model = store.getInstalledModels().find((m) => m.id === modelId);
@@ -207,6 +318,10 @@ function registerIpc(): void {
 }
 
 app.whenReady().then(() => {
+  const initialSettings = store.getSettings();
+  if (initialSettings.customEnginePath) {
+    engine.setCustomExecutablePath(initialSettings.customEnginePath);
+  }
   registerIpc();
   createWindow();
 

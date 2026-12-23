@@ -11,9 +11,12 @@ import {
   FileCode2,
   FilePlus2,
   FolderPlus,
+  Globe,
   Loader2,
   RotateCcw,
   Search,
+  Server,
+  TerminalSquare,
   Trash2,
   X,
 } from 'lucide-react';
@@ -114,12 +117,24 @@ const ToolChip: React.FC<{
         return <Trash2 size={12.5} className="text-rose-400" />;
       case 'search_text':
         return <Search size={12.5} className="text-zinc-400" />;
+      case 'run_command':
+        return <TerminalSquare size={12.5} className="text-zinc-200" />;
+      case 'ssh_exec':
+        return <Server size={12.5} className="text-zinc-200" />;
+      case 'browser_open':
+      case 'browser_read':
+      case 'browser_click':
+      case 'browser_type':
+      case 'browser_screenshot':
+        return <Globe size={12.5} className="text-zinc-200" />;
       default:
         return <FileCode2 size={12.5} className="text-zinc-400" />;
     }
   })();
 
   const hasDiff = Boolean(checkpoint?.diffText || tc.previewDiff);
+  const isCmdApproval =
+    tc.status === 'pending' && (tc.previewAction === 'command' || tc.previewAction === 'ssh');
 
   return (
     <div className="overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.02]">
@@ -192,22 +207,50 @@ const ToolChip: React.FC<{
         </div>
       )}
 
+      {tc.screenshotDataUrl && (
+        <div className="border-t border-white/[0.07] p-2">
+          <img
+            src={tc.screenshotDataUrl}
+            alt="Browser capture"
+            className="max-h-72 w-full rounded-lg border border-white/[0.1] object-contain"
+          />
+        </div>
+      )}
+
+      {isCmdApproval && (
+        <div className="border-t border-white/[0.08] bg-black/40 px-3 py-2 font-mono text-[11.5px] text-zinc-100">
+          <div className="mb-1 text-[10px] uppercase tracking-wider text-zinc-500">
+            {tc.previewAction === 'ssh' ? `SSH Host: ${tc.previewTarget}` : `PowerShell · ${tc.previewTarget}`}
+          </div>
+          <pre className="whitespace-pre-wrap break-all">{tc.previewCommand}</pre>
+        </div>
+      )}
+
       {tc.status === 'pending' && (
-        <div className="flex items-center justify-between gap-2 border-t border-amber-500/20 bg-amber-500/[0.06] px-3 py-2">
-          <span className="text-[11.5px] text-amber-200/90">
-            Approval required before modifying <span className="font-mono">{tc.previewPath || 'file'}</span>
+        <div className="flex items-center justify-between gap-2 border-t border-white/[0.12] bg-white/[0.05] px-3 py-2">
+          <span className="text-[11.5px] text-zinc-200">
+            {tc.previewAction === 'ssh'
+              ? `Allow remote SSH command on ${tc.previewTarget}?`
+              : tc.previewAction === 'command'
+              ? 'Allow PowerShell command execution?'
+              : (
+                <>
+                  Approval required before modifying{' '}
+                  <span className="font-mono">{tc.previewPath || 'file'}</span>
+                </>
+              )}
           </span>
           <div className="flex items-center gap-1.5">
             <button
               onClick={() => onApprove(tc.id, false)}
-              className="flex items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-[11.5px] text-zinc-300 hover:bg-white/[0.1]"
+              className="flex items-center gap-1 rounded-lg border border-white/[0.12] bg-white/[0.05] px-2.5 py-1 text-[11.5px] text-zinc-300 hover:bg-white/[0.12]"
             >
               <X size={12} />
               Reject
             </button>
             <button
               onClick={() => onApprove(tc.id, true)}
-              className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11.5px] font-medium text-zinc-950 hover:bg-emerald-400"
+              className="flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-950 hover:bg-zinc-200"
             >
               <Check size={12} />
               Approve

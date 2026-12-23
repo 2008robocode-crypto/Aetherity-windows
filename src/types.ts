@@ -3,8 +3,13 @@ import type { AetherityAPI } from '../electron/preload';
 export type {
   AgentStreamEvent,
   AppSettings,
+  AutomationTask,
+  BrowserCommandRequest,
+  BrowserCommandResult,
   ChatMessage,
+  CommandResult,
   Conversation,
+  CustomMcpPlugin,
   DownloadProgress,
   EngineStatus,
   FileDiffCheckpoint,
@@ -18,6 +23,8 @@ export type {
   QueueBehavior,
   RightPaneTab,
   SendKey,
+  SshHost,
+  TerminalEntry,
   ThinkingMode,
   ToolCallRecord,
 } from '../electron/types';

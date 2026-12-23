@@ -95,7 +95,18 @@ export class EngineManager {
   private lastError: string | null = null;
   private logs: string[] = [];
   private installAbort: AbortController | null = null;
+  private customExecutablePath: string | null = null;
   private onStatusChange?: (status: EngineStatus) => void;
+
+  setCustomExecutablePath(exePath: string | null): void {
+    this.customExecutablePath = exePath && exePath.trim() ? path.resolve(exePath.trim()) : null;
+    this.emitStatus();
+  }
+
+  getEngineFolder(): string {
+    const exe = this.getExecutablePath();
+    return exe ? path.dirname(exe) : getEngineDir();
+  }
 
   setStatusListener(listener: (status: EngineStatus) => void): void {
     this.onStatusChange = listener;
@@ -116,6 +127,11 @@ export class EngineManager {
   }
 
   getExecutablePath(): string | null {
+    // 0. User-selected custom llama-server.exe
+    if (this.customExecutablePath && fs.existsSync(this.customExecutablePath)) {
+      return this.customExecutablePath;
+    }
+
     // 1. User-downloaded standalone engine
     const userFound = findExecutableRecursive(getEngineDir(), 'llama-server.exe');
     if (userFound) return userFound;
@@ -170,20 +186,32 @@ export class EngineManager {
 
     try {
       this.pushLog('Checking latest ggml-org/llama.cpp Windows Vulkan release...');
-      const release = (await fetchJson(
-        'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest'
-      )) as {
+      const releases = (await fetchJson(
+        'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=25'
+      )) as Array<{
         tag_name?: string;
         assets?: Array<{ name: string; browser_download_url: string; size?: number }>;
-      };
+      }>;
 
-      const assets = release.assets ?? [];
-      const vulkanAsset = assets.find(
-        (a) => a.name.toLowerCase().includes('win-vulkan-x64') && a.name.toLowerCase().endsWith('.zip')
-      );
+      const list = Array.isArray(releases) ? releases : [];
+      let release: { tag_name?: string } | undefined;
+      let vulkanAsset: { name: string; browser_download_url: string; size?: number } | undefined;
 
-      if (!vulkanAsset) {
-        throw new Error('Could not find win-vulkan-x64.zip asset in latest llama.cpp release.');
+      for (const rel of list) {
+        const match = (rel.assets ?? []).find(
+          (a) => a.name.toLowerCase().includes('win-vulkan-x64') && a.name.toLowerCase().endsWith('.zip')
+        );
+        if (match) {
+          release = rel;
+          vulkanAsset = match;
+          break;
+        }
+      }
+
+      if (!vulkanAsset || !release) {
+        throw new Error(
+          'Could not find a win-vulkan-x64.zip asset in the last 25 llama.cpp GitHub releases.'
+        );
       }
 
       const engineDir = getEngineDir();
