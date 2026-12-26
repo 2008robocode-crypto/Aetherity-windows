@@ -1,4 +1,7 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { pathToFileURL } from 'url';
 import {
   AgentStreamEvent,
   AppSettings,
@@ -185,11 +188,11 @@ function buildTools(
       type: 'function',
       function: {
         name: 'browser_open',
-        description: 'Open a URL in Aetherity’s built-in Chromium browser panel (subject to URL rules).',
+        description: 'Open an http(s) URL OR a local HTML file path / file:// URL inside Aetherity’s built-in Chromium browser panel.',
         parameters: {
           type: 'object',
           properties: {
-            url: { type: 'string', description: 'Full http:// or https:// URL to open' },
+            url: { type: 'string', description: 'Full http://, https://, file:// URL, or local/relative path to an HTML file (e.g. index.html)' },
           },
           required: ['url'],
         },
@@ -207,11 +210,11 @@ function buildTools(
       type: 'function',
       function: {
         name: 'browser_click',
-        description: 'Click an element in the built-in browser using a CSS selector.',
+        description: 'Click a visible element in the built-in browser using its numeric ref from browser_read (preferred, e.g. "12"), a CSS selector, or visible link/button text.',
         parameters: {
           type: 'object',
           properties: {
-            selector: { type: 'string', description: 'CSS selector of the link or button to click' },
+            selector: { type: 'string', description: 'Numeric ref from browser_read (preferred), CSS selector, or visible text' },
           },
           required: ['selector'],
         },
@@ -221,12 +224,13 @@ function buildTools(
       type: 'function',
       function: {
         name: 'browser_type',
-        description: 'Type text into an input or textarea in the built-in browser.',
+        description: 'Type text into an input/textarea in the built-in browser using its numeric ref from browser_read (preferred) or CSS selector. Set submit=true to press Enter / submit the search form automatically.',
         parameters: {
           type: 'object',
           properties: {
-            selector: { type: 'string', description: 'CSS selector of the input element' },
+            selector: { type: 'string', description: 'Numeric ref from browser_read (preferred) or CSS selector' },
             text: { type: 'string', description: 'Text to enter' },
+            submit: { type: 'boolean', description: 'If true, presses Enter / submits the form right after typing (great for search bars)' },
           },
           required: ['selector', 'text'],
         },
@@ -356,7 +360,7 @@ export class AgentLoopManager {
         ? `\nSaved SSH hosts (usable with ssh_exec): ${settings.sshHosts.map((h) => `${h.label} (${h.username ? `${h.username}@` : ''}${h.host}:${h.port})`).join(', ')}`
         : '';
 
-    const browserNote = `\nBuilt-in Agentic Browser tools available: browser_open, browser_read, browser_click, browser_type, browser_screenshot.`;
+    const browserNote = `\nBuilt-in Browser: ALWAYS call browser_open first, then browser_read to get numeric element ref IDs (e.g. "12"). Pass those numeric ref IDs to browser_click and browser_type (use submit=true on search inputs to press Enter automatically — don't guess CSS selectors!). For local HTML files, pass the relative/absolute path or file:// URL. NEVER write "[Completed actions: ...]" in text.`;
 
     if (!projectPath) {
       return [
@@ -391,12 +395,33 @@ export class AgentLoopManager {
     mode: ThinkingMode
   ): {
     isExternal: boolean;
-    baseUrl: string;
+    requestUrl: string;
     apiKey: string;
     modelName: string;
     localModel?: InstalledModel;
     supportsThinking: boolean;
   } {
+    if (settings.externalEnabled && settings.externalMode === 'bearer') {
+      const invokeUrl = settings.externalInvokeUrl.trim();
+      const modelName = settings.externalBearerModel.trim();
+      if (!invokeUrl) {
+        throw new Error('Configure an Invoke URL in Settings → Models → External API.');
+      }
+      if (!settings.externalApiKey.trim()) {
+        throw new Error('Configure a Bearer API Key in Settings → Models → External API.');
+      }
+      if (!modelName) {
+        throw new Error('Configure a Model ID in Settings → Models → External API.');
+      }
+      return {
+        isExternal: true,
+        requestUrl: invokeUrl,
+        apiKey: settings.externalApiKey.trim(),
+        modelName,
+        supportsThinking: false,
+      };
+    }
+
     if (settings.externalEnabled && settings.externalBaseUrl.trim()) {
       const modelName =
         mode === 'thinking'
@@ -407,7 +432,7 @@ export class AgentLoopManager {
       }
       return {
         isExternal: true,
-        baseUrl: settings.externalBaseUrl.replace(/\/+$/, ''),
+        requestUrl: `${settings.externalBaseUrl.replace(/\/+$/, '')}/chat/completions`,
         apiKey: settings.externalApiKey.trim(),
         modelName,
         supportsThinking: true,
@@ -432,7 +457,7 @@ export class AgentLoopManager {
 
     return {
       isExternal: false,
-      baseUrl: `http://127.0.0.1:${settings.enginePort || 18421}/v1`,
+      requestUrl: `http://127.0.0.1:${settings.enginePort || 18421}/v1/chat/completions`,
       apiKey: '',
       modelName: chosen.name,
       localModel: chosen,
@@ -535,22 +560,37 @@ export class AgentLoopManager {
         );
       }
 
-      const apiMessages: ApiMessage[] = [
-        { role: 'system', content: this.buildSystemPrompt(settings, projectPath, mode) },
-      ];
+      const systemPrompt = this.buildSystemPrompt(settings, projectPath, mode);
+      const apiMessages: ApiMessage[] = [{ role: 'system', content: systemPrompt }];
 
+      // Build clean history and strip any old "[Completed actions: ...]" prefixes so the model never parrots them
+      const historyMsgs: ApiMessage[] = [];
       for (const msg of conv.messages.slice(0, -1)) {
         if (msg.role === 'user') {
-          apiMessages.push({ role: 'user', content: msg.content });
-        } else {
-          apiMessages.push({ role: 'assistant', content: msg.content || '' });
+          historyMsgs.push({ role: 'user', content: msg.content });
+        } else if (msg.content && msg.content.trim()) {
+          const cleaned = msg.content.replace(/^\[Completed actions:[^\]]*\]\s*/i, '').trim();
+          if (cleaned) historyMsgs.push({ role: 'assistant', content: cleaned });
         }
       }
 
-      if (mentionContext.length > 0) {
-        const last = apiMessages[apiMessages.length - 1];
+      if (mentionContext.length > 0 && historyMsgs.length > 0) {
+        const last = historyMsgs[historyMsgs.length - 1];
         last.content = `${last.content}\n\n---\nAttached context:\n${mentionContext.join('\n\n')}`;
       }
+
+      // Smart context budget trimming so long threads never overflow local 16k/32k windows
+      const tokenBudget = Math.max(4096, Math.floor((settings.contextSize || 16384) * 0.68));
+      const estTokens = (s: string | null) => Math.ceil((s?.length ?? 0) / 3.8) + 8;
+      let usedTokens = estTokens(systemPrompt) + 800; // reserve for tools schema & reply
+      const keptReversed: ApiMessage[] = [];
+      for (let i = historyMsgs.length - 1; i >= 0; i--) {
+        const cost = estTokens(historyMsgs[i].content);
+        if (keptReversed.length > 0 && usedTokens + cost > tokenBudget) break;
+        keptReversed.push(historyMsgs[i]);
+        usedTokens += cost;
+      }
+      apiMessages.push(...keptReversed.reverse());
 
       const tools = buildTools(
         Boolean(projectPath),
@@ -578,20 +618,33 @@ export class AgentLoopManager {
           model: target.isExternal ? target.modelName : target.localModel?.id || target.modelName,
           messages: apiMessages,
           stream: true,
-          temperature: mode === 'thinking' ? 0.6 : 0.2,
+          temperature: mode === 'thinking' ? 0.6 : 0.45,
           top_p: mode === 'thinking' ? 0.95 : 0.85,
+          frequency_penalty: 0.15,
+          presence_penalty: 0.05,
           tools,
           tool_choice: 'auto',
         };
+
+        if (!target.isExternal) {
+          payload.repeat_penalty = 1.08;
+        }
 
         if (target.supportsThinking) {
           payload.chat_template_kwargs = { enable_thinking: mode === 'thinking' };
         }
 
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
+        if (target.apiKey) {
+          const cleanKey = target.apiKey
+            .trim()
+            .replace(/^Bearer\s+/i, '')
+            .replace(/^["']|["']$/g, '')
+            .trim();
+          if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
+        }
 
-        const res = await fetch(`${target.baseUrl}/chat/completions`, {
+        const res = await fetch(target.requestUrl, {
           method: 'POST',
           headers,
           body: JSON.stringify(payload),
@@ -608,6 +661,7 @@ export class AgentLoopManager {
         let sseBuffer = '';
         const splitter = new ThinkTagSplitter();
         let turnContent = '';
+        let repeatBreak = false;
         const assembledCalls: Array<{ id: string; name: string; arguments: string }> = [];
 
         while (true) {
@@ -676,6 +730,16 @@ export class AgentLoopManager {
                   type: 'content',
                   text: split.content,
                 });
+
+                // Guard against degenerate local-model repetition loops
+                if (turnContent.length > 260) {
+                  const tailChunk = turnContent.slice(-90);
+                  const prevOccurrences = turnContent.slice(0, -90).split(tailChunk).length - 1;
+                  if (prevOccurrences >= 2) {
+                    repeatBreak = true;
+                    break;
+                  }
+                }
               }
             }
 
@@ -694,7 +758,21 @@ export class AgentLoopManager {
                 if (tc.function?.arguments) assembledCalls[idx].arguments += tc.function.arguments;
               }
             }
+            if (repeatBreak) break;
           }
+          if (repeatBreak) break;
+        }
+
+        if (repeatBreak) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+          const note = '\n\n*(Stopped repetitive output loop.)*';
+          assistantMsg.content += note;
+          emit({ conversationId, messageId: assistantMsg.id, type: 'content', text: note });
+          break;
         }
 
         const tail = splitter.flush();
@@ -949,8 +1027,29 @@ export class AgentLoopManager {
     if (name.startsWith('browser_')) {
       const requestId = crypto.randomUUID();
       if (name === 'browser_open') {
-        const rawUrl = String(args.url ?? '').trim();
-        const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+        const rawInput = String(args.url ?? '').trim();
+        let url = rawInput;
+
+        if (/^file:\/\//i.test(rawInput)) {
+          url = rawInput;
+        } else if (
+          /^[a-zA-Z]:[\\/]/.test(rawInput) ||
+          rawInput.toLowerCase().endsWith('.html') ||
+          rawInput.toLowerCase().endsWith('.htm')
+        ) {
+          const candidate =
+            projectPath && !path.isAbsolute(rawInput)
+              ? path.resolve(projectPath, rawInput)
+              : path.resolve(rawInput);
+          if (fs.existsSync(candidate)) {
+            url = pathToFileURL(candidate).href;
+          } else if (!/^https?:\/\//i.test(rawInput)) {
+            throw new Error(`Local HTML file not found: ${candidate}`);
+          }
+        } else if (!/^https?:\/\//i.test(rawInput)) {
+          url = `https://${rawInput}`;
+        }
+
         const check = checkUrlAllowed(
           url,
           settings.allowedUrls,
@@ -986,6 +1085,7 @@ export class AgentLoopManager {
           action: 'type',
           selector: String(args.selector ?? ''),
           text: String(args.text ?? ''),
+          submit: Boolean(args.submit),
         });
         if (!res.ok) throw new Error(res.error || 'Browser type failed.');
         return { toolOutput: JSON.stringify(res.data ?? { ok: true }) };

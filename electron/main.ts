@@ -6,10 +6,14 @@ import { getModelsDir, ModelStore } from './modelStore';
 import { EngineManager } from './engineManager';
 import { AgentLoopManager } from './agentLoop';
 import {
+  createNewWorkspaceFile,
+  createNewWorkspaceFolder,
   flattenWorkspaceFiles,
+  getWorkspaceGitInfo,
   listWorkspaceTree,
   readRawWorkspaceFile,
   revertCheckpoint,
+  saveRawWorkspaceFile,
 } from './workspaceAgent';
 import { importSshConfigHosts, runLocalCommand, runSshCommand } from './shellRunner';
 import {
@@ -165,6 +169,18 @@ function registerIpc(): void {
   ipcMain.handle('workspace:readFile', (_e, projectPath: string, relPath: string) =>
     readRawWorkspaceFile(projectPath, relPath)
   );
+  ipcMain.handle('workspace:saveFile', (_e, projectPath: string, relPath: string, content: string) =>
+    saveRawWorkspaceFile(projectPath, relPath, content)
+  );
+  ipcMain.handle('workspace:createFile', (_e, projectPath: string, relPath: string) =>
+    createNewWorkspaceFile(projectPath, relPath)
+  );
+  ipcMain.handle('workspace:createFolder', (_e, projectPath: string, relPath: string) =>
+    createNewWorkspaceFolder(projectPath, relPath)
+  );
+  ipcMain.handle('workspace:gitInfo', (_e, projectPath: string) =>
+    getWorkspaceGitInfo(projectPath)
+  );
   ipcMain.handle('workspace:reveal', (_e, targetPath: string) => shell.showItemInFolder(targetPath));
 
   // Checkpoints / Undo
@@ -177,6 +193,25 @@ function registerIpc(): void {
     if (cp.reverted) return conv;
     revertCheckpoint(cp);
     cp.reverted = true;
+    conv.updatedAt = Date.now();
+    store.upsertConversation(conv);
+    return conv;
+  });
+  ipcMain.handle('checkpoint:revertAll', (_e, conversationId: string) => {
+    const all = store.getConversations();
+    const conv = all.find((c) => c.id === conversationId);
+    if (!conv) throw new Error('Conversation not found.');
+    for (let i = conv.checkpoints.length - 1; i >= 0; i--) {
+      const cp = conv.checkpoints[i];
+      if (!cp.reverted) {
+        try {
+          revertCheckpoint(cp);
+          cp.reverted = true;
+        } catch {
+          // ignore already-removed files
+        }
+      }
+    }
     conv.updatedAt = Date.now();
     store.upsertConversation(conv);
     return conv;
@@ -232,6 +267,11 @@ function registerIpc(): void {
   ipcMain.handle('models:download', (_e, catalogId: string) =>
     modelStore.downloadCatalogModel(catalogId, (progress) => send('download:progress', progress))
   );
+  ipcMain.handle('models:downloadCustom', (_e, repoOrUrl: string, filename: string) =>
+    modelStore.downloadCustomHfModel(repoOrUrl, filename, (progress) =>
+      send('download:progress', progress)
+    )
+  );
   ipcMain.handle('models:cancelDownload', (_e, id: string) => modelStore.cancelDownload(id));
   ipcMain.handle('models:importLocal', async () => {
     if (!mainWindow) return null;
@@ -270,21 +310,61 @@ function registerIpc(): void {
     engine.setCustomExecutablePath(chosen);
     return engine.getStatus();
   });
-  ipcMain.handle('external:test', async (_e, baseUrl: string, apiKey: string) => {
-    const clean = baseUrl.trim().replace(/\/+$/, '');
-    if (!clean) return { ok: false, error: 'Base URL is required.' };
-    try {
-      const headers: Record<string, string> = {};
-      if (apiKey.trim()) headers.Authorization = `Bearer ${apiKey.trim()}`;
-      const res = await fetch(`${clean}/models`, { headers });
-      if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
-      const json = (await res.json()) as { data?: Array<{ id?: string }> };
-      const models = (json.data ?? []).map((m) => m.id || '').filter(Boolean);
-      return { ok: true, count: models.length, sample: models.slice(0, 6) };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  ipcMain.handle(
+    'external:test',
+    async (
+      _e,
+      mode: 'openai' | 'bearer',
+      url: string,
+      apiKey: string,
+      model?: string
+    ) => {
+      const clean = url.trim().replace(/\/+$/, '');
+      if (!clean) {
+        return {
+          ok: false,
+          error: mode === 'bearer' ? 'Invoke URL is required.' : 'Base URL is required.',
+        };
+      }
+      try {
+        const headers: Record<string, string> = {};
+        const cleanKey = apiKey
+          .trim()
+          .replace(/^Bearer\s+/i, '')
+          .replace(/^["']|["']$/g, '')
+          .trim();
+        if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
+
+        if (mode === 'bearer') {
+          if (!model?.trim()) return { ok: false, error: 'Model ID is required.' };
+          headers['Content-Type'] = 'application/json';
+          const res = await fetch(clean, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: model.trim(),
+              messages: [{ role: 'user', content: 'ping' }],
+              max_tokens: 1,
+              stream: false,
+            }),
+          });
+          if (!res.ok) {
+            const txt = await res.text().catch(() => '');
+            return { ok: false, error: `HTTP ${res.status}${txt ? `: ${txt.slice(0, 140)}` : ''}` };
+          }
+          return { ok: true, count: 1, sample: [model.trim()] };
+        }
+
+        const res = await fetch(`${clean}/models`, { headers });
+        if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+        const json = (await res.json()) as { data?: Array<{ id?: string }> };
+        const models = (json.data ?? []).map((m) => m.id || '').filter(Boolean);
+        return { ok: true, count: models.length, sample: models.slice(0, 6) };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
     }
-  });
+  );
   ipcMain.handle('engine:start', async (_e, modelId: string) => {
     const settings = store.getSettings();
     const model = store.getInstalledModels().find((m) => m.id === modelId);
@@ -316,6 +396,17 @@ function registerIpc(): void {
     return res.canceled ? null : res.filePaths[0] ?? null;
   });
 }
+
+app.on('web-contents-created', (_event, contents) => {
+  if (contents.getType() === 'webview') {
+    contents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url)) {
+        contents.loadURL(url).catch(() => {});
+      }
+      return { action: 'deny' };
+    });
+  }
+});
 
 app.whenReady().then(() => {
   const initialSettings = store.getSettings();

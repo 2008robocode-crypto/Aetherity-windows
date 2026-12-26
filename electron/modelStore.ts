@@ -100,14 +100,27 @@ export function downloadFileWithProgress(
     }
 
     const client = url.startsWith('https://') ? https : http;
+    const partPath = `${destPath}.part`;
+    let existingBytes = 0;
+    try {
+      if (fs.existsSync(partPath)) {
+        existingBytes = fs.statSync(partPath).size;
+      }
+    } catch {
+      existingBytes = 0;
+    }
+
+    const headers: Record<string, string> = {
+      'User-Agent': 'Aetherity-Desktop/1.1',
+      Accept: '*/*',
+    };
+    if (existingBytes > 0 && kind === 'model') {
+      headers.Range = `bytes=${existingBytes}-`;
+    }
+
     const req = client.get(
       url,
-      {
-        headers: {
-          'User-Agent': 'Aetherity-Desktop/0.1',
-          Accept: '*/*',
-        },
-      },
+      { headers },
       (res) => {
         const status = res.statusCode ?? 0;
         if (status >= 300 && status < 400 && res.headers.location) {
@@ -123,29 +136,64 @@ export function downloadFileWithProgress(
           return;
         }
 
+        // If server returns 416 Range Not Satisfiable, file may already be complete
+        if (status === 416 && existingBytes > 0) {
+          res.resume();
+          try {
+            if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+            fs.renameSync(partPath, destPath);
+            onProgress({
+              id,
+              label,
+              kind,
+              receivedBytes: existingBytes,
+              totalBytes: existingBytes,
+              speedBps: 0,
+              status: 'done',
+            });
+            resolve();
+            return;
+          } catch (err) {
+            reject(err);
+            return;
+          }
+        }
+
         if (status < 200 || status >= 300) {
           res.resume();
           reject(new Error(`HTTP ${status} downloading ${label}`));
           return;
         }
 
-        const totalBytes = parseInt(res.headers['content-length'] || '0', 10) || 0;
-        const partPath = `${destPath}.part`;
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        const fileStream = fs.createWriteStream(partPath);
+        const isResumed = status === 206 && existingBytes > 0;
+        const contentLen = parseInt(res.headers['content-length'] || '0', 10) || 0;
+        const rangeHeader = res.headers['content-range'];
+        let totalBytes = isResumed ? existingBytes + contentLen : contentLen;
+        if (rangeHeader) {
+          const m = rangeHeader.match(/\/(\d+)$/);
+          if (m) totalBytes = parseInt(m[1], 10);
+        }
 
-        let receivedBytes = 0;
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        const fileStream = fs.createWriteStream(partPath, {
+          flags: isResumed ? 'a' : 'w',
+        });
+
+        let receivedBytes = isResumed ? existingBytes : 0;
         let lastTime = Date.now();
-        let lastBytes = 0;
+        let lastBytes = receivedBytes;
         let speedBps = 0;
 
         const onAbort = () => {
           req.destroy();
           fileStream.close();
-          try {
-            if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
-          } catch {
-            // ignore
+          // Keep .part on pause/cancel for model downloads so users can resume!
+          if (kind !== 'model') {
+            try {
+              if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+            } catch {
+              // ignore
+            }
           }
           onProgress({ id, label, kind, receivedBytes, totalBytes, speedBps: 0, status: 'cancelled' });
           reject(new Error('Cancelled'));
@@ -189,11 +237,6 @@ export function downloadFileWithProgress(
 
         fileStream.on('error', (err) => {
           signal.removeEventListener('abort', onAbort);
-          try {
-            if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
-          } catch {
-            // ignore
-          }
           reject(err);
         });
       }
@@ -298,6 +341,85 @@ export class ModelStore {
       throw err;
     } finally {
       this.activeDownloads.delete(catalogId);
+    }
+  }
+
+  async downloadCustomHfModel(
+    repoOrUrl: string,
+    filenameInput: string,
+    onProgress: (p: DownloadProgress) => void
+  ): Promise<InstalledModel> {
+    let url = '';
+    let filename = '';
+    const trimmed = repoOrUrl.trim();
+
+    if (/^https?:\/\//i.test(trimmed)) {
+      url = trimmed.replace('/blob/', '/resolve/');
+      if (!url.includes('?')) url += '?download=true';
+      const urlPath = new URL(url).pathname;
+      filename = path.basename(urlPath);
+    } else {
+      filename = filenameInput.trim();
+      if (!trimmed || !filename) {
+        throw new Error('Provide either a full Hugging Face GGUF URL, or both repo (owner/repo) and filename.');
+      }
+      url = `https://huggingface.co/${trimmed}/resolve/main/${filename}?download=true`;
+    }
+
+    if (!filename.toLowerCase().endsWith('.gguf')) {
+      throw new Error('Target file must end with .gguf');
+    }
+
+    const id = `hf-${crypto.createHash('md5').update(filename).digest('hex').slice(0, 8)}`;
+    if (this.activeDownloads.has(id)) {
+      throw new Error(`${filename} is already downloading.`);
+    }
+
+    const controller = new AbortController();
+    this.activeDownloads.set(id, controller);
+    const destPath = path.join(getModelsDir(), filename);
+    const cleanName = filename.replace(/\.gguf$/i, '');
+    const lower = cleanName.toLowerCase();
+    const supportsThinking = lower.includes('think') || (lower.includes('qwen3') && !lower.includes('coder'));
+
+    try {
+      await downloadFileWithProgress(url, destPath, id, cleanName, 'model', onProgress, controller.signal);
+      const stat = fs.statSync(destPath);
+      const installed: InstalledModel = {
+        id,
+        name: cleanName,
+        filePath: destPath,
+        sizeBytes: stat.size,
+        source: 'catalog',
+        supportsThinking,
+        addedAt: Date.now(),
+      };
+      const existing = this.store.getInstalledModels().filter((m) => m.filePath !== destPath);
+      existing.unshift(installed);
+      this.store.saveInstalledModels(existing);
+      const settings = this.store.getSettings();
+      if (!settings.fastModelId) {
+        settings.fastModelId = installed.id;
+        this.store.saveSettings(settings);
+      }
+      return installed;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== 'Cancelled') {
+        onProgress({
+          id,
+          label: cleanName,
+          kind: 'model',
+          receivedBytes: 0,
+          totalBytes: 0,
+          speedBps: 0,
+          status: 'error',
+          error: msg,
+        });
+      }
+      throw err;
+    } finally {
+      this.activeDownloads.delete(id);
     }
   }
 

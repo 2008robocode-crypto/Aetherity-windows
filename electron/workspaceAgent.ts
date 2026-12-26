@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { execFile } from 'child_process';
 import { createTwoFilesPatch } from 'diff';
 import { FileDiffCheckpoint, FileEntry } from './types';
 
@@ -200,6 +201,60 @@ export function readRawWorkspaceFile(projectPath: string, filePath: string): str
   const { absPath, relPath } = resolveSafePath(projectPath, filePath);
   if (!fs.existsSync(absPath)) throw new Error(`File not found: ${relPath}`);
   return fs.readFileSync(absPath, 'utf-8');
+}
+
+export function saveRawWorkspaceFile(projectPath: string, filePath: string, content: string): void {
+  const { absPath } = resolveSafePath(projectPath, filePath);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  fs.writeFileSync(absPath, content, 'utf-8');
+}
+
+export function createNewWorkspaceFile(projectPath: string, filePath: string): string {
+  const { absPath, relPath } = resolveSafePath(projectPath, filePath);
+  if (fs.existsSync(absPath)) throw new Error(`Already exists: ${relPath}`);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  fs.writeFileSync(absPath, '', 'utf-8');
+  return relPath;
+}
+
+export function createNewWorkspaceFolder(projectPath: string, folderPath: string): string {
+  const { absPath, relPath } = resolveSafePath(projectPath, folderPath);
+  fs.mkdirSync(absPath, { recursive: true });
+  return relPath;
+}
+
+export function getWorkspaceGitInfo(projectPath: string): Promise<{
+  isRepo: boolean;
+  branch: string;
+  dirtyCount: number;
+}> {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      ['rev-parse', '--abbrev-ref', 'HEAD'],
+      { cwd: projectPath, timeout: 3000, windowsHide: true },
+      (err, stdout) => {
+        if (err) {
+          resolve({ isRepo: false, branch: '', dirtyCount: 0 });
+          return;
+        }
+        const branch = stdout.trim() || 'HEAD';
+        execFile(
+          'git',
+          ['status', '--porcelain'],
+          { cwd: projectPath, timeout: 3000, windowsHide: true },
+          (stErr, stOut) => {
+            const dirtyCount = stErr
+              ? 0
+              : stOut
+                  .split(/\r?\n/)
+                  .filter((l) => l.trim().length > 0).length;
+            resolve({ isRepo: true, branch, dirtyCount });
+          }
+        );
+      }
+    );
+  });
 }
 
 export function searchWorkspaceText(

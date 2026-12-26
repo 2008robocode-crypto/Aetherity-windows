@@ -40,8 +40,31 @@ interface ComposerProps {
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onOpenModels: () => void;
   onOpenPaneTab: (tab: 'terminal' | 'browser') => void;
+  onNewThread: () => void;
   onNotify: (msg: string) => void;
 }
+
+interface SlashAction {
+  cmd: string;
+  label: string;
+  desc: string;
+  prompt?: string;
+}
+
+const SLASH_ACTIONS: SlashAction[] = [
+  { cmd: '/fix', label: '/fix', desc: 'Find and fix bugs or errors in the workspace', prompt: 'Inspect this workspace, locate any errors or bugs, and fix them cleanly.' },
+  { cmd: '/review', label: '/review', desc: 'Review current git changes and flag issues', prompt: 'Run git diff via run_command and review the changes concisely for bugs or risks.' },
+  { cmd: '/explain', label: '/explain', desc: 'Explain workspace structure and key modules', prompt: 'Explain the architecture and key files of this workspace concisely.' },
+  { cmd: '/test', label: '/test', desc: 'Run tests/build and summarize any failures', prompt: 'Detect the test or build command for this project, run it, and summarize the result.' },
+  { cmd: '/browse', label: '/browse', desc: 'Open a URL in the built-in Agentic Browser' },
+  { cmd: '/ssh', label: '/ssh', desc: 'Run a remote command on a saved SSH host' },
+  { cmd: '/fast', label: '/fast', desc: 'Switch composer to Fast mode' },
+  { cmd: '/think', label: '/think', desc: 'Switch composer to Thinking mode' },
+  { cmd: '/turbo', label: '/turbo', desc: 'Enable Turbo (auto-apply local edits & commands)' },
+  { cmd: '/ask', label: '/ask', desc: 'Enable Ask (approval cards before edits & commands)' },
+  { cmd: '/new', label: '/new', desc: 'Start a fresh thread' },
+  { cmd: '/clear', label: '/clear', desc: 'Clear current draft and mentions' },
+];
 
 export const Composer: React.FC<ComposerProps> = ({
   projectPath,
@@ -57,6 +80,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onUpdateSettings,
   onOpenModels,
   onOpenPaneTab,
+  onNewThread,
   onNotify,
 }) => {
   const [text, setText] = useState('');
@@ -66,6 +90,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [permMenuOpen, setPermMenuOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [slashQuery, setSlashQuery] = useState<string | null>(null);
+  const [slashIdx, setSlashIdx] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -73,7 +99,9 @@ export const Composer: React.FC<ComposerProps> = ({
   const permissionMode = settings.permissionMode;
 
   const activeModelName = settings.externalEnabled
-    ? (mode === 'thinking' ? settings.externalThinkingModel : settings.externalFastModel) || 'External Model'
+    ? settings.externalMode === 'bearer'
+      ? settings.externalBearerModel || 'Bearer Model'
+      : (mode === 'thinking' ? settings.externalThinkingModel : settings.externalFastModel) || 'External Model'
     : (() => {
         const desiredId = mode === 'thinking' ? settings.thinkingModelId || settings.fastModelId : settings.fastModelId || settings.thinkingModelId;
         const found = installedModels.find((m) => m.id === desiredId) || installedModels[0];
@@ -102,11 +130,63 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const handleChange = (val: string) => {
     setText(val);
+    if (val.startsWith('/') && !val.includes(' ')) {
+      setSlashQuery(val.slice(1));
+      setSlashIdx(0);
+      setMentionQuery(null);
+      return;
+    }
+    setSlashQuery(null);
     const match = val.match(/(?:^|\s)@([^\s]*)$/);
     if (match) {
       setMentionQuery(match[1]);
     } else {
       setMentionQuery(null);
+    }
+  };
+
+  const filteredSlash =
+    slashQuery !== null
+      ? SLASH_ACTIONS.filter((a) => a.cmd.slice(1).includes(slashQuery.toLowerCase()))
+      : [];
+
+  const runSlashAction = (action: SlashAction) => {
+    setSlashQuery(null);
+    if (action.prompt) {
+      setText('');
+      onSend(action.prompt, mentions, mode);
+      setMentions([]);
+      return;
+    }
+    if (action.cmd === '/fast') {
+      setText('');
+      onUpdateSettings({ thinkingMode: 'fast' });
+      onNotify('Switched to Fast mode.');
+    } else if (action.cmd === '/think') {
+      setText('');
+      onUpdateSettings({ thinkingMode: 'thinking' });
+      onNotify('Switched to Thinking mode.');
+    } else if (action.cmd === '/turbo') {
+      setText('');
+      onUpdateSettings({ permissionMode: 'turbo' });
+      onNotify('Permission mode: Turbo (auto-apply).');
+    } else if (action.cmd === '/ask') {
+      setText('');
+      onUpdateSettings({ permissionMode: 'ask' });
+      onNotify('Permission mode: Ask (approval required).');
+    } else if (action.cmd === '/new') {
+      setText('');
+      onNewThread();
+    } else if (action.cmd === '/clear') {
+      setText('');
+      setMentions([]);
+    } else if (action.cmd === '/browse') {
+      setText('Open in the built-in browser and summarize: https://');
+      onOpenPaneTab('browser');
+      textareaRef.current?.focus();
+    } else if (action.cmd === '/ssh') {
+      setText('Using ssh_exec on my saved host, run: ');
+      textareaRef.current?.focus();
     }
   };
 
@@ -135,8 +215,26 @@ export const Composer: React.FC<ComposerProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashQuery !== null && filteredSlash.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashIdx((i) => (i + 1) % filteredSlash.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashIdx((i) => (i - 1 + filteredSlash.length) % filteredSlash.length);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        runSlashAction(filteredSlash[slashIdx] ?? filteredSlash[0]);
+        return;
+      }
+    }
     if (e.key === 'Escape') {
       setMentionQuery(null);
+      setSlashQuery(null);
       setPlusOpen(false);
       setProjectMenuOpen(false);
       setModelMenuOpen(false);
@@ -159,6 +257,27 @@ export const Composer: React.FC<ComposerProps> = ({
 
   return (
     <div ref={containerRef} className="relative mx-auto w-full max-w-[740px] px-4 pb-5 pt-2">
+      {/* / Slash Actions palette */}
+      {slashQuery !== null && filteredSlash.length > 0 && (
+        <div className="glass-panel absolute bottom-[calc(100%-4px)] left-4 z-40 w-[340px] overflow-hidden rounded-2xl p-1.5">
+          <div className="px-2.5 py-1 text-[10.5px] font-medium text-zinc-400">
+            Actions (↑↓ navigate · Enter run)
+          </div>
+          {filteredSlash.map((action, idx) => (
+            <button
+              key={action.cmd}
+              onClick={() => runSlashAction(action)}
+              className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-1.5 text-left transition ${
+                idx === slashIdx ? 'bg-white/[0.14] text-white' : 'text-zinc-300 hover:bg-white/[0.08]'
+              }`}
+            >
+              <span className="font-mono text-[12px] font-medium text-white">{action.label}</span>
+              <span className="truncate text-[11px] text-zinc-400">{action.desc}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Mention autocomplete popup */}
       {mentionQuery !== null && (
         <div className="absolute bottom-[calc(100%-4px)] left-4 z-40 w-[340px] overflow-hidden rounded-xl border border-white/[0.12] bg-panel p-1.5 shadow-2xl">

@@ -54,10 +54,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   thinkingModelId: null,
   thinkingMode: 'fast',
   externalEnabled: false,
+  externalMode: 'openai',
   externalBaseUrl: 'http://127.0.0.1:11434/v1',
+  externalInvokeUrl: '',
   externalApiKey: '',
   externalFastModel: 'qwen3-coder:30b',
   externalThinkingModel: 'qwen3:30b',
+  externalBearerModel: '',
   sshHosts: [],
   openLinksIn: 'builtin',
   downloadLocation: '',
@@ -159,26 +162,6 @@ export default function App() {
       setTerminalEntries((prev) => [...prev.slice(-120), entry]);
       setRightPaneOpen(true);
     });
-    const offBrowser = window.aetherity.browser.onCommand(async (req: BrowserCommandRequest) => {
-      setRightPaneOpen(true);
-      setRightTab('browser');
-      // Wait briefly for <webview> ref if pane was previously closed
-      let tries = 0;
-      while (!browserRef.current && tries < 25) {
-        await new Promise((r) => setTimeout(r, 80));
-        tries++;
-      }
-      if (!browserRef.current) {
-        window.aetherity.browser.sendResult({
-          requestId: req.requestId,
-          ok: false,
-          error: 'Built-in browser failed to mount.',
-        });
-        return;
-      }
-      const res = await browserRef.current.executeCommand(req);
-      window.aetherity.browser.sendResult(res);
-    });
     const offDl = window.aetherity.downloads.onProgress((p) => {
       setDownloads((prev) => ({ ...prev, [p.id]: p }));
       if (p.status === 'done' && p.kind === 'model') {
@@ -259,11 +242,36 @@ export default function App() {
       offMax();
       offEng();
       offTerm();
-      offBrowser();
       offDl();
       offAgent();
     };
   }, [notify, refreshWorkspace, activeProjectPath]);
+
+  // Dedicated browser RPC listener so workspace switches never drop in-flight browser commands
+  useEffect(() => {
+    const offBrowser = window.aetherity.browser.onCommand(async (req: BrowserCommandRequest) => {
+      setRightPaneOpen(true);
+      setRightTab('browser');
+      let tries = 0;
+      while (!browserRef.current && tries < 40) {
+        await new Promise((r) => setTimeout(r, 80));
+        tries++;
+      }
+      if (!browserRef.current) {
+        window.aetherity.browser.sendResult({
+          requestId: req.requestId,
+          ok: false,
+          error: 'Built-in browser failed to mount.',
+        });
+        return;
+      }
+      const res = await browserRef.current.executeCommand(req);
+      window.aetherity.browser.sendResult(res);
+    });
+    return () => {
+      offBrowser();
+    };
+  }, []);
 
   useEffect(() => {
     refreshWorkspace(activeProjectPath);
@@ -433,6 +441,18 @@ export default function App() {
     }
   };
 
+  const handleRevertAllCheckpoints = async () => {
+    if (!activeId) return;
+    try {
+      const updated = await window.aetherity.checkpoint.revertAll(activeId);
+      setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      refreshWorkspace(activeProjectPath);
+      notify('Reverted all changes in this thread.');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const openSettings = (tab = 'general') => {
     setSettingsTab(tab);
     setSettingsOpen(true);
@@ -504,6 +524,9 @@ export default function App() {
               statusText={statusText}
               onApproveTool={(id, approved) => window.aetherity.agent.approve(id, approved)}
               onRevertCheckpoint={handleRevertCheckpoint}
+              onRetryPrompt={(prompt, mentions) =>
+                handleSend(prompt, mentions ?? [], settings.thinkingMode)
+              }
             />
           )}
 
@@ -524,6 +547,7 @@ export default function App() {
               setRightPaneOpen(true);
               setRightTab(t);
             }}
+            onNewThread={handleNewConversation}
             onNotify={notify}
           />
         </main>
@@ -539,6 +563,7 @@ export default function App() {
             onPickProject={handlePickProject}
             checkpoints={activeConversation?.checkpoints ?? []}
             onRevertCheckpoint={handleRevertCheckpoint}
+            onRevertAllCheckpoints={handleRevertAllCheckpoints}
             terminalEntries={terminalEntries}
             onRunCommand={async (cmd) => {
               await window.aetherity.terminal.run(cmd, activeProjectPath);
@@ -590,6 +615,14 @@ export default function App() {
           onDownloadModel={async (id) => {
             try {
               await window.aetherity.models.download(id);
+            } catch (err) {
+              notify(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onDownloadCustomModel={async (repoOrUrl, filename) => {
+            try {
+              notify('Starting custom Hugging Face download...');
+              await window.aetherity.models.downloadCustom(repoOrUrl, filename);
             } catch (err) {
               notify(err instanceof Error ? err.message : String(err));
             }

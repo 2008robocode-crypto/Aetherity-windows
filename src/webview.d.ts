@@ -22,7 +22,9 @@ declare global {
         React.HTMLAttributes<WebviewElement> & {
           src?: string;
           partition?: string;
+          useragent?: string;
           allowpopups?: boolean | string;
+          webpreferences?: string;
         },
         WebviewElement
       >;

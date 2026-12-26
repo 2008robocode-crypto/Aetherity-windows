@@ -29,6 +29,7 @@ interface ChatViewProps {
   statusText: string | null;
   onApproveTool: (toolCallId: string, approved: boolean) => void;
   onRevertCheckpoint: (checkpointId: string) => void;
+  onRetryPrompt?: (prompt: string, mentions?: string[]) => void;
 }
 
 const CodeBlock: React.FC<{ className?: string; children?: React.ReactNode }> = ({
@@ -268,8 +269,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
   statusText,
   onApproveTool,
   onRevertCheckpoint,
+  onRetryPrompt,
 }) => {
   const endRef = useRef<HTMLDivElement>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const copyText = (id: string, content: string) => {
+    navigator.clipboard.writeText(content);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1400);
+  };
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -283,21 +292,39 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {messages.map((msg) => {
           if (msg.role === 'user') {
             return (
-              <div key={msg.id} className="flex flex-col items-end">
+              <div key={msg.id} className="group flex flex-col items-end">
                 {msg.mentions && msg.mentions.length > 0 && (
                   <div className="mb-1 flex flex-wrap justify-end gap-1">
                     {msg.mentions.map((m) => (
                       <span
                         key={m}
-                        className="rounded border border-blue-500/25 bg-blue-500/10 px-1.5 py-[1px] font-mono text-[10px] text-blue-300"
+                        className="rounded border border-white/15 bg-white/[0.06] px-1.5 py-[1px] font-mono text-[10px] text-zinc-300"
                       >
                         @{m}
                       </span>
                     ))}
                   </div>
                 )}
-                <div className="max-w-[82%] whitespace-pre-wrap rounded-2xl border border-white/[0.08] bg-[#16161b] px-4 py-2.5 text-[13.5px] leading-relaxed text-zinc-100">
+                <div className="max-w-[82%] whitespace-pre-wrap rounded-2xl border border-white/[0.1] bg-white/[0.06] px-4 py-2.5 text-[13.5px] leading-relaxed text-zinc-100">
                   {msg.content}
+                </div>
+                <div className="mt-1 flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+                  <button
+                    onClick={() => copyText(msg.id, msg.content)}
+                    className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200"
+                  >
+                    {copiedId === msg.id ? <Check size={10} /> : <Copy size={10} />}
+                    {copiedId === msg.id ? 'Copied' : 'Copy'}
+                  </button>
+                  {onRetryPrompt && (
+                    <button
+                      onClick={() => onRetryPrompt(msg.content, msg.mentions)}
+                      className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200"
+                    >
+                      <RotateCcw size={10} />
+                      Re-run
+                    </button>
+                  )}
                 </div>
               </div>
             );
@@ -356,12 +383,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 </div>
               )}
 
-              {/* Footer meta */}
-              {!msg.isStreaming && (msg.modelLabel || msg.elapsedMs) && (
-                <div className="flex items-center gap-2 pt-0.5 text-[10.5px] text-zinc-600">
-                  {msg.modelLabel && <span>{msg.modelLabel}</span>}
-                  {msg.mode && <span className="capitalize">· {msg.mode}</span>}
-                  {msg.elapsedMs && <span>· {(msg.elapsedMs / 1000).toFixed(1)}s</span>}
+              {/* Footer meta + Copy */}
+              {!msg.isStreaming && (msg.modelLabel || msg.elapsedMs || msg.content) && (
+                <div className="flex items-center justify-between pt-0.5 text-[10.5px] text-zinc-600">
+                  <div className="flex items-center gap-2">
+                    {msg.modelLabel && <span>{msg.modelLabel}</span>}
+                    {msg.mode && <span className="capitalize">· {msg.mode}</span>}
+                    {msg.elapsedMs && <span>· {(msg.elapsedMs / 1000).toFixed(1)}s</span>}
+                  </div>
+                  {msg.content && (
+                    <button
+                      onClick={() => copyText(msg.id, msg.content)}
+                      className="flex items-center gap-1 rounded px-1.5 py-0.5 text-zinc-500 transition hover:bg-white/[0.06] hover:text-zinc-200"
+                    >
+                      {copiedId === msg.id ? <Check size={10.5} /> : <Copy size={10.5} />}
+                      {copiedId === msg.id ? 'Copied' : 'Copy'}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

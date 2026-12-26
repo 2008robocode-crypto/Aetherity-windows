@@ -55,11 +55,23 @@ const api = {
       ipcRenderer.invoke('workspace:flatFiles', projectPath),
     readFile: (projectPath: string, relPath: string): Promise<string> =>
       ipcRenderer.invoke('workspace:readFile', projectPath, relPath),
+    saveFile: (projectPath: string, relPath: string, content: string): Promise<void> =>
+      ipcRenderer.invoke('workspace:saveFile', projectPath, relPath, content),
+    createFile: (projectPath: string, relPath: string): Promise<string> =>
+      ipcRenderer.invoke('workspace:createFile', projectPath, relPath),
+    createFolder: (projectPath: string, relPath: string): Promise<string> =>
+      ipcRenderer.invoke('workspace:createFolder', projectPath, relPath),
+    gitInfo: (
+      projectPath: string
+    ): Promise<{ isRepo: boolean; branch: string; dirtyCount: number }> =>
+      ipcRenderer.invoke('workspace:gitInfo', projectPath),
     reveal: (targetPath: string): Promise<void> => ipcRenderer.invoke('workspace:reveal', targetPath),
   },
   checkpoint: {
     revert: (conversationId: string, checkpointId: string): Promise<Conversation> =>
       ipcRenderer.invoke('checkpoint:revert', conversationId, checkpointId),
+    revertAll: (conversationId: string): Promise<Conversation> =>
+      ipcRenderer.invoke('checkpoint:revertAll', conversationId),
   },
   terminal: {
     run: (command: string, cwd: string | null): Promise<TerminalEntry> =>
@@ -89,6 +101,8 @@ const api = {
     installed: (): Promise<InstalledModel[]> => ipcRenderer.invoke('models:installed'),
     download: (catalogId: string): Promise<InstalledModel> =>
       ipcRenderer.invoke('models:download', catalogId),
+    downloadCustom: (repoOrUrl: string, filename: string): Promise<InstalledModel> =>
+      ipcRenderer.invoke('models:downloadCustom', repoOrUrl, filename),
     cancelDownload: (id: string): Promise<void> => ipcRenderer.invoke('models:cancelDownload', id),
     importLocal: (): Promise<InstalledModel | null> => ipcRenderer.invoke('models:importLocal'),
     remove: (modelId: string, deleteFile: boolean): Promise<InstalledModel[]> =>
@@ -111,10 +125,12 @@ const api = {
   },
   external: {
     test: (
-      baseUrl: string,
-      apiKey: string
+      mode: 'openai' | 'bearer',
+      url: string,
+      apiKey: string,
+      model?: string
     ): Promise<{ ok: boolean; count?: number; sample?: string[]; error?: string }> =>
-      ipcRenderer.invoke('external:test', baseUrl, apiKey),
+      ipcRenderer.invoke('external:test', mode, url, apiKey, model),
   },
   downloads: {
     onProgress: (cb: (p: DownloadProgress) => void) => {

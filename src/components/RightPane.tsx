@@ -5,14 +5,18 @@ import {
   Cpu,
   ExternalLink,
   FileCode2,
+  FilePlus2,
   Folder,
   FolderOpen,
+  FolderPlus,
+  GitBranch,
   GitCompareArrows,
   Globe,
   Loader2,
   Play,
   RefreshCw,
   RotateCcw,
+  Save,
   Square,
   TerminalSquare,
   Trash2,
@@ -38,6 +42,7 @@ interface RightPaneProps {
   onPickProject: () => void;
   checkpoints: FileDiffCheckpoint[];
   onRevertCheckpoint: (checkpointId: string) => void;
+  onRevertAllCheckpoints: () => void;
   terminalEntries: TerminalEntry[];
   onRunCommand: (command: string) => Promise<void>;
   onClearTerminal: () => void;
@@ -115,6 +120,7 @@ export const RightPane: React.FC<RightPaneProps> = ({
   onPickProject,
   checkpoints,
   onRevertCheckpoint,
+  onRevertAllCheckpoints,
   terminalEntries,
   onRunCommand,
   onClearTerminal,
@@ -128,20 +134,79 @@ export const RightPane: React.FC<RightPaneProps> = ({
   requestedFile,
   onClearRequestedFile,
 }) => {
-  const [previewFile, setPreviewFile] = useState<{ relPath: string; absPath: string; content: string } | null>(null);
+  const [previewFile, setPreviewFile] = useState<{
+    relPath: string;
+    absPath: string;
+    content: string;
+    savedContent: string;
+  } | null>(null);
+  const [savingFile, setSavingFile] = useState(false);
+  const [createMode, setCreateMode] = useState<'file' | 'folder' | null>(null);
+  const [createPath, setCreatePath] = useState('');
+  const [gitInfo, setGitInfo] = useState<{ isRepo: boolean; branch: string; dirtyCount: number } | null>(null);
   const [expandedCp, setExpandedCp] = useState<string | null>(null);
   const [cmdInput, setCmdInput] = useState('');
   const [runningCmd, setRunningCmd] = useState(false);
   const termEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (!projectPath) {
+      setGitInfo(null);
+      return;
+    }
+    window.aetherity.workspace
+      .gitInfo(projectPath)
+      .then(setGitInfo)
+      .catch(() => setGitInfo(null));
+  }, [projectPath, tree]);
+
+  useEffect(() => {
     if (!requestedFile || !projectPath) return;
     window.aetherity.workspace
       .readFile(projectPath, requestedFile)
-      .then((content) => setPreviewFile({ relPath: requestedFile, absPath: requestedFile, content }))
-      .catch(() => setPreviewFile({ relPath: requestedFile, absPath: requestedFile, content: '(Unable to preview file)' }))
+      .then((content) =>
+        setPreviewFile({ relPath: requestedFile, absPath: requestedFile, content, savedContent: content })
+      )
+      .catch(() =>
+        setPreviewFile({
+          relPath: requestedFile,
+          absPath: requestedFile,
+          content: '(Unable to preview file)',
+          savedContent: '(Unable to preview file)',
+        })
+      )
       .finally(() => onClearRequestedFile?.());
   }, [requestedFile, projectPath, onClearRequestedFile]);
+
+  const savePreviewFile = async () => {
+    if (!projectPath || !previewFile || savingFile) return;
+    setSavingFile(true);
+    try {
+      await window.aetherity.workspace.saveFile(projectPath, previewFile.relPath, previewFile.content);
+      setPreviewFile((prev) => (prev ? { ...prev, savedContent: prev.content } : null));
+      onRefreshTree();
+    } finally {
+      setSavingFile(false);
+    }
+  };
+
+  const submitCreateItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!projectPath || !createMode || !createPath.trim()) return;
+    try {
+      if (createMode === 'file') {
+        const rel = await window.aetherity.workspace.createFile(projectPath, createPath.trim());
+        setPreviewFile({ relPath: rel, absPath: rel, content: '', savedContent: '' });
+      } else {
+        await window.aetherity.workspace.createFolder(projectPath, createPath.trim());
+      }
+      setCreateMode(null);
+      setCreatePath('');
+      onRefreshTree();
+    } catch {
+      setCreateMode(null);
+    }
+  };
 
   useEffect(() => {
     if (tab === 'terminal') {
@@ -153,9 +218,14 @@ export const RightPane: React.FC<RightPaneProps> = ({
     if (!projectPath || entry.isDirectory) return;
     try {
       const content = await window.aetherity.workspace.readFile(projectPath, entry.relativePath);
-      setPreviewFile({ relPath: entry.relativePath, absPath: entry.path, content });
+      setPreviewFile({ relPath: entry.relativePath, absPath: entry.path, content, savedContent: content });
     } catch {
-      setPreviewFile({ relPath: entry.relativePath, absPath: entry.path, content: '(Unable to preview file)' });
+      setPreviewFile({
+        relPath: entry.relativePath,
+        absPath: entry.path,
+        content: '(Unable to preview file)',
+        savedContent: '(Unable to preview file)',
+      });
     }
   };
 
@@ -203,7 +273,7 @@ export const RightPane: React.FC<RightPaneProps> = ({
       </div>
 
       {/* Tab Body */}
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 flex-1 flex-col">
         {/* Keep BrowserPane mounted so active webpage persists across tab switches */}
         <BrowserPane ref={browserRef} visible={tab === 'browser'} />
 
@@ -225,11 +295,43 @@ export const RightPane: React.FC<RightPaneProps> = ({
               </div>
             ) : (
               <div className="flex min-h-0 flex-1 flex-col">
-                <div className="flex items-center justify-between border-b border-white/[0.06] px-3 py-1.5 text-[11px]">
-                  <span className="truncate font-medium text-zinc-300" title={projectPath}>
-                    {projectPath.split(/[/\\]/).filter(Boolean).pop()}
-                  </span>
-                  <div className="flex items-center gap-1">
+                <div className="flex items-center justify-between gap-1 border-b border-white/[0.06] px-2.5 py-1.5 text-[11px]">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate font-medium text-zinc-300" title={projectPath}>
+                      {projectPath.split(/[/\\]/).filter(Boolean).pop()}
+                    </span>
+                    {gitInfo?.isRepo && (
+                      <span
+                        title={`${gitInfo.branch} (${gitInfo.dirtyCount} uncommitted)`}
+                        className="inline-flex shrink-0 items-center gap-1 rounded bg-white/[0.07] px-1.5 py-[1px] font-mono text-[9.5px] text-zinc-300"
+                      >
+                        <GitBranch size={9.5} />
+                        {gitInfo.branch}
+                        {gitInfo.dirtyCount > 0 ? `*${gitInfo.dirtyCount}` : ''}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <button
+                      onClick={() => {
+                        setCreateMode('file');
+                        setCreatePath('');
+                      }}
+                      title="New file"
+                      className="rounded p-1 text-zinc-500 hover:bg-white/[0.08] hover:text-white"
+                    >
+                      <FilePlus2 size={11.5} />
+                    </button>
+                    <button
+                      onClick={() => {
+                        setCreateMode('folder');
+                        setCreatePath('');
+                      }}
+                      title="New folder"
+                      className="rounded p-1 text-zinc-500 hover:bg-white/[0.08] hover:text-white"
+                    >
+                      <FolderPlus size={11.5} />
+                    </button>
                     <button
                       onClick={onRefreshTree}
                       title="Refresh files"
@@ -247,7 +349,35 @@ export const RightPane: React.FC<RightPaneProps> = ({
                   </div>
                 </div>
 
-                <div className={`overflow-y-auto p-1.5 ${previewFile ? 'h-[45%] border-b border-white/[0.08]' : 'flex-1'}`}>
+                {createMode && (
+                  <form
+                    onSubmit={submitCreateItem}
+                    className="flex items-center gap-1.5 border-b border-white/[0.07] bg-black/35 px-2.5 py-1.5"
+                  >
+                    <input
+                      autoFocus
+                      value={createPath}
+                      onChange={(e) => setCreatePath(e.target.value)}
+                      placeholder={createMode === 'file' ? 'src/newFile.ts' : 'src/newFolder'}
+                      className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="rounded bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-950"
+                    >
+                      Create
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreateMode(null)}
+                      className="text-zinc-500 hover:text-white"
+                    >
+                      <X size={12} />
+                    </button>
+                  </form>
+                )}
+
+                <div className={`overflow-y-auto p-1.5 ${previewFile ? 'h-[40%] border-b border-white/[0.08]' : 'flex-1'}`}>
                   {tree.map((entry) => (
                     <TreeNode
                       key={entry.path}
@@ -259,22 +389,52 @@ export const RightPane: React.FC<RightPaneProps> = ({
                   ))}
                 </div>
 
-                {previewFile && (
-                  <div className="flex min-h-0 flex-1 flex-col bg-black/35">
-                    <div className="flex items-center justify-between border-b border-white/[0.07] px-2.5 py-1.5 text-[11px]">
-                      <span className="truncate font-mono text-zinc-200">{previewFile.relPath}</span>
-                      <button
-                        onClick={() => setPreviewFile(null)}
-                        className="rounded p-0.5 text-zinc-500 hover:bg-white/[0.08] hover:text-white"
-                      >
-                        <X size={12} />
-                      </button>
+                {previewFile && (() => {
+                  const isDirty = previewFile.content !== previewFile.savedContent;
+                  return (
+                    <div className="flex min-h-0 flex-1 flex-col bg-black/40">
+                      <div className="flex items-center justify-between gap-1.5 border-b border-white/[0.07] px-2.5 py-1.5 text-[11px]">
+                        <span className="truncate font-mono text-zinc-200">
+                          {previewFile.relPath}
+                          {isDirty ? ' •' : ''}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {isDirty && (
+                            <button
+                              onClick={savePreviewFile}
+                              disabled={savingFile}
+                              title="Save file (Ctrl+S)"
+                              className="flex items-center gap-1 rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-zinc-950 hover:bg-zinc-200"
+                            >
+                              <Save size={10} />
+                              {savingFile ? '...' : 'Save'}
+                            </button>
+                          )}
+                          <button
+                            onClick={() => setPreviewFile(null)}
+                            className="rounded p-0.5 text-zinc-500 hover:bg-white/[0.08] hover:text-white"
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      </div>
+                      <textarea
+                        spellCheck={false}
+                        value={previewFile.content}
+                        onChange={(e) =>
+                          setPreviewFile((prev) => (prev ? { ...prev, content: e.target.value } : null))
+                        }
+                        onKeyDown={(e) => {
+                          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                            e.preventDefault();
+                            savePreviewFile();
+                          }
+                        }}
+                        className="flex-1 resize-none bg-transparent p-2.5 font-mono text-[11px] leading-relaxed text-zinc-200 focus:outline-none"
+                      />
                     </div>
-                    <pre className="flex-1 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed text-zinc-300">
-                      {previewFile.content}
-                    </pre>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             )}
           </>
@@ -292,6 +452,15 @@ export const RightPane: React.FC<RightPaneProps> = ({
               </div>
             ) : (
               <div className="space-y-2">
+                {activeCount > 1 && (
+                  <button
+                    onClick={onRevertAllCheckpoints}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/[0.12] bg-white/[0.05] py-1.5 text-[11.5px] font-medium text-zinc-200 transition hover:bg-white/[0.12]"
+                  >
+                    <RotateCcw size={11.5} />
+                    Undo All ({activeCount} changes)
+                  </button>
+                )}
                 {[...checkpoints].reverse().map((cp) => {
                   const isOpen = expandedCp === cp.id;
                   return (

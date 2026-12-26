@@ -40,6 +40,7 @@ export interface BrowserCommandRequest {
   url?: string;
   selector?: string;
   text?: string;
+  submit?: boolean;
 }
 
 export interface BrowserCommandResult {
@@ -98,10 +99,13 @@ export interface AppSettings {
   thinkingMode: ThinkingMode;
   // Optional external OpenAI-compatible provider
   externalEnabled: boolean;
+  externalMode: 'openai' | 'bearer';
   externalBaseUrl: string;
+  externalInvokeUrl: string;
   externalApiKey: string;
   externalFastModel: string;
   externalThinkingModel: string;
+  externalBearerModel: string;
   // SSH saved hosts
   sshHosts: SshHost[];
   // Browser preferences & actuation rules

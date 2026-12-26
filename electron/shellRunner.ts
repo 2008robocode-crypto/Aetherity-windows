@@ -204,8 +204,12 @@ export function checkUrlAllowed(
     return { ok: false, reason: `Invalid URL: ${urlStr}` };
   }
 
+  if (parsed.protocol === 'file:') {
+    return { ok: true };
+  }
+
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { ok: false, reason: `Only http:// and https:// URLs are allowed by Browser Subagent.` };
+    return { ok: false, reason: `Only http://, https://, and local file:// URLs are allowed by Browser Subagent.` };
   }
 
   const host = parsed.hostname.toLowerCase();

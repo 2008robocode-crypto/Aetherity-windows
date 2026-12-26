@@ -43,6 +43,7 @@ interface SettingsModalProps {
   onInstallEngine: () => void;
   onCancelEngineInstall: () => void;
   onDownloadModel: (catalogId: string) => void;
+  onDownloadCustomModel: (repoOrUrl: string, filename: string) => void;
   onCancelDownload: (id: string) => void;
   onImportLocalGguf: () => void;
   onRemoveModel: (modelId: string, deleteFile: boolean) => void;
@@ -73,6 +74,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onInstallEngine,
   onCancelEngineInstall,
   onDownloadModel,
+  onDownloadCustomModel,
   onCancelDownload,
   onImportLocalGguf,
   onRemoveModel,
@@ -87,6 +89,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [externalTestMsg, setExternalTestMsg] = useState<string | null>(null);
   const [newAllowRule, setNewAllowRule] = useState('');
   const [newDenyRule, setNewDenyRule] = useState('');
+  const [customRepo, setCustomRepo] = useState('');
+  const [customFile, setCustomFile] = useState('');
 
   const addSshHost = () => {
     if (!newHost.label.trim() || !newHost.host.trim()) return;
@@ -178,7 +182,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </nav>
 
           <div className="mt-2 border-t border-white/[0.06] pt-2.5 px-2 text-[11px] text-zinc-500">
-            <div className="font-medium text-zinc-300">Aetherity v1.0.0</div>
+            <div className="font-medium text-zinc-300">Aetherity v1.1.0</div>
             <div className="truncate text-[10.5px] text-zinc-600">Standalone · llama.cpp Vulkan</div>
           </div>
         </div>
@@ -718,6 +722,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </section>
 
+                {/* 4b. Custom Hugging Face GGUF Download (with HTTP Range Resume!) */}
+                <section className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
+                  <h3 className="text-[13px] font-medium text-zinc-100">Download Any Hugging Face GGUF</h3>
+                  <p className="mt-0.5 text-[11px] text-zinc-500">
+                    Paste a full Hugging Face `.gguf` URL, or enter <span className="font-mono text-zinc-400">owner/repo</span> + filename. Downloads support automatic resume!
+                  </p>
+                  <div className="mt-2.5 flex items-center gap-2">
+                    <input
+                      value={customRepo}
+                      onChange={(e) => setCustomRepo(e.target.value)}
+                      placeholder="owner/repo OR https://huggingface.co/.../model.gguf"
+                      className="min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-black/35 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-200 focus:outline-none"
+                    />
+                    <input
+                      value={customFile}
+                      onChange={(e) => setCustomFile(e.target.value)}
+                      placeholder="filename.gguf (if repo)"
+                      className="w-44 rounded-lg border border-white/[0.1] bg-black/35 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-200 focus:outline-none"
+                    />
+                    <button
+                      onClick={() => {
+                        if (!customRepo.trim()) return;
+                        onDownloadCustomModel(customRepo.trim(), customFile.trim());
+                        setCustomRepo('');
+                        setCustomFile('');
+                      }}
+                      disabled={!customRepo.trim()}
+                      className="flex shrink-0 items-center gap-1 rounded-lg bg-white px-3 py-1.5 text-[11.5px] font-medium text-zinc-950 hover:bg-zinc-200 disabled:opacity-40"
+                    >
+                      <Download size={12} /> Pull
+                    </button>
+                  </div>
+
+                  {Object.values(downloads)
+                    .filter((d) => d.kind === 'model' && d.id.startsWith('hf-'))
+                    .map((dl) => (
+                      <div key={dl.id} className="mt-2.5 space-y-1 rounded-lg border border-white/[0.07] bg-black/25 p-2.5">
+                        <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                          <span className="truncate font-medium">{dl.label}</span>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="text-zinc-400">
+                              {dl.status === 'downloading'
+                                ? `${dl.totalBytes ? `${Math.round((dl.receivedBytes / dl.totalBytes) * 100)}% · ` : ''}${formatBytes(dl.speedBps)}/s`
+                                : dl.status === 'error'
+                                ? dl.error || 'Error'
+                                : dl.status}
+                            </span>
+                            {dl.status === 'downloading' && (
+                              <button
+                                onClick={() => onCancelDownload(dl.id)}
+                                className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/30"
+                              >
+                                Pause
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {dl.status === 'downloading' && dl.totalBytes > 0 && (
+                          <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.08]">
+                            <div
+                              className="h-full rounded-full bg-white transition-all"
+                              style={{
+                                width: `${Math.min(100, Math.round((dl.receivedBytes / dl.totalBytes) * 100))}%`,
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                </section>
+
                 {/* 5. Optional External OpenAI-Compatible Endpoint */}
                 <section className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-4">
                   <div className="flex items-center justify-between">
@@ -737,55 +812,129 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </div>
                   {settings.externalEnabled && (
-                    <div className="mt-3 grid grid-cols-2 gap-3 border-t border-white/[0.06] pt-3 text-[11.5px] text-zinc-400">
-                      <label>
-                        Base URL
-                        <input
-                          value={settings.externalBaseUrl}
-                          onChange={(e) => onUpdateSettings({ externalBaseUrl: e.target.value })}
-                          placeholder="http://127.0.0.1:11434/v1"
-                          className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
-                        />
-                      </label>
-                      <label>
-                        API Key (optional)
-                        <input
-                          type="password"
-                          value={settings.externalApiKey}
-                          onChange={(e) => onUpdateSettings({ externalApiKey: e.target.value })}
-                          className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
-                        />
-                      </label>
-                      <label>
-                        Fast Model ID
-                        <input
-                          value={settings.externalFastModel}
-                          onChange={(e) => onUpdateSettings({ externalFastModel: e.target.value })}
-                          className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
-                        />
-                      </label>
-                      <label>
-                        Thinking Model ID
-                        <input
-                          value={settings.externalThinkingModel}
-                          onChange={(e) => onUpdateSettings({ externalThinkingModel: e.target.value })}
-                          className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
-                        />
-                      </label>
-                      <div className="col-span-2 flex items-center justify-between gap-2 pt-1">
+                    <div className="mt-3 space-y-3 border-t border-white/[0.06] pt-3">
+                      {/* API Auth / Endpoint Mode toggle */}
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11.5px] text-zinc-400">Endpoint format</span>
+                        <div className="flex rounded-lg border border-white/[0.1] bg-black/35 p-0.5 text-[11px]">
+                          <button
+                            onClick={() => {
+                              setExternalTestMsg(null);
+                              onUpdateSettings({ externalMode: 'openai' });
+                            }}
+                            className={`rounded-md px-2.5 py-1 transition ${
+                              (settings.externalMode ?? 'openai') === 'openai'
+                                ? 'bg-white text-zinc-950 font-medium'
+                                : 'text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            Standard (Base URL)
+                          </button>
+                          <button
+                            onClick={() => {
+                              setExternalTestMsg(null);
+                              onUpdateSettings({ externalMode: 'bearer' });
+                            }}
+                            className={`rounded-md px-2.5 py-1 transition ${
+                              settings.externalMode === 'bearer'
+                                ? 'bg-white text-zinc-950 font-medium'
+                                : 'text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            Bearer (Invoke URL)
+                          </button>
+                        </div>
+                      </div>
+
+                      {settings.externalMode === 'bearer' ? (
+                        <div className="grid grid-cols-2 gap-3 text-[11.5px] text-zinc-400">
+                          <label className="col-span-2">
+                            Invoke URL
+                            <input
+                              value={settings.externalInvokeUrl || ''}
+                              onChange={(e) => onUpdateSettings({ externalInvokeUrl: e.target.value })}
+                              placeholder="https://integrate.api.nvidia.com/v1/chat/completions"
+                              className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 font-mono text-[12px] text-zinc-200 focus:outline-none"
+                            />
+                          </label>
+                          <label>
+                            Bearer API Key
+                            <input
+                              type="password"
+                              value={settings.externalApiKey}
+                              onChange={(e) => onUpdateSettings({ externalApiKey: e.target.value })}
+                              placeholder="nvapi-... / sk-..."
+                              className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 font-mono text-[12px] text-zinc-200 focus:outline-none"
+                            />
+                          </label>
+                          <label>
+                            Model
+                            <input
+                              value={settings.externalBearerModel || ''}
+                              onChange={(e) => onUpdateSettings({ externalBearerModel: e.target.value })}
+                              placeholder="e.g. qwen/qwen3-coder-480b-a35b-instruct"
+                              className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 font-mono text-[12px] text-zinc-200 focus:outline-none"
+                            />
+                          </label>
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-3 text-[11.5px] text-zinc-400">
+                          <label>
+                            Base URL
+                            <input
+                              value={settings.externalBaseUrl}
+                              onChange={(e) => onUpdateSettings({ externalBaseUrl: e.target.value })}
+                              placeholder="http://127.0.0.1:11434/v1"
+                              className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                            />
+                          </label>
+                          <label>
+                            API Key (optional)
+                            <input
+                              type="password"
+                              value={settings.externalApiKey}
+                              onChange={(e) => onUpdateSettings({ externalApiKey: e.target.value })}
+                              className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                            />
+                          </label>
+                          <label>
+                            Fast Model ID
+                            <input
+                              value={settings.externalFastModel}
+                              onChange={(e) => onUpdateSettings({ externalFastModel: e.target.value })}
+                              className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                            />
+                          </label>
+                          <label>
+                            Thinking Model ID
+                            <input
+                              value={settings.externalThinkingModel}
+                              onChange={(e) => onUpdateSettings({ externalThinkingModel: e.target.value })}
+                              className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#16161b] px-2.5 py-1.5 text-[12px] text-zinc-200 focus:outline-none"
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
                         <span className="truncate font-mono text-[11px] text-zinc-400">
                           {externalTestMsg || 'Verify endpoint connectivity'}
                         </span>
                         <button
                           onClick={async () => {
                             setExternalTestMsg('Testing...');
+                            const isBearer = settings.externalMode === 'bearer';
                             const res = await window.aetherity.external.test(
-                              settings.externalBaseUrl,
-                              settings.externalApiKey
+                              isBearer ? 'bearer' : 'openai',
+                              isBearer ? settings.externalInvokeUrl || '' : settings.externalBaseUrl,
+                              settings.externalApiKey,
+                              isBearer ? settings.externalBearerModel : undefined
                             );
                             setExternalTestMsg(
                               res.ok
-                                ? `Connected (${res.count ?? 0} models: ${(res.sample ?? []).join(', ')})`
+                                ? isBearer
+                                  ? `Connected (Bearer OK: ${settings.externalBearerModel})`
+                                  : `Connected (${res.count ?? 0} models: ${(res.sample ?? []).join(', ')})`
                                 : `Failed: ${res.error}`
                             );
                           }}
